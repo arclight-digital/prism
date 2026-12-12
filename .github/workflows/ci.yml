@@ -37,6 +37,6 @@ jobs:
       - run: npm ci
       - run: >
           npm install --no-save
-          typescript@5 vue vue-tsc svelte svelte-check solid-js preact
+          typescript@5 vue vue-tsc svelte svelte-check solid-js @solidjs/web preact
           react @types/react @lit/react @angular/core @angular/forms
       - run: npm run test:types

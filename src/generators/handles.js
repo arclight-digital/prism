@@ -17,6 +17,21 @@
  * distance and no answer at all for `edit()`, `next()` or `getCrop()`.
  */
 
+import { slotSnippetNames } from './identifiers.js';
+
+/**
+ * Local identifier for the imported element class. Kept verbatim unless it
+ * collides with `meta.pascalName` (e.g. `export class Modal` without prefix)
+ * or a framework import symbol (`Dynamic`, `Component`, `Input`, etc.).
+ */
+export function elementClassIdent(meta, reserved = new Set()) {
+  let name = meta.className;
+  if (name !== meta.pascalName && !reserved.has(name)) return name;
+  name = `${meta.className}Element`;
+  while (name === meta.pascalName || reserved.has(name)) name = `_${name}`;
+  return name;
+}
+
 /**
  * Whether this component's wrapper must expose the element.
  *
@@ -27,8 +42,9 @@
  * @param {string} [framework] - the config section's name
  * @returns {boolean}
  */
-export function needsHandle(meta, framework) {
-  if ((meta.methods?.length ?? 0) === 0) return false;
+export function needsHandle(meta, framework, config = {}) {
+  const always = config?.handles === 'all';
+  if (!always && (meta.methods?.length ?? 0) === 0) return false;
   // `@lit/react` forwards refs to the element already — the one framework where
   // an imperative API was reachable all along.
   if (framework === 'react') return false;
@@ -47,10 +63,10 @@ export function needsHandle(meta, framework) {
  */
 export const HANDLE_MARKER = {
   vue: (meta) => `defineExpose({ ${handleName(meta)}: __el });`,
-  svelte: (meta) => `export function ${handleName(meta)}(): ${meta.className} | undefined {`,
-  angular: (meta) => `get ${handleName(meta)}(): ${meta.className} {`,
-  solid: (meta) => `ref?: ${meta.className} | ((el: ${meta.className}) => void);`,
-  preact: (meta) => `useImperativeHandle(forwarded, () => ref.current as ${meta.className}, []);`,
+  svelte: (meta, cls = meta.className) => `export function ${handleName(meta)}(): ${cls} | undefined {`,
+  angular: (meta, cls = meta.className) => `get ${handleName(meta)}(): ${cls} {`,
+  solid: (meta, cls = meta.className) => `ref?: JSX.Ref<${cls}>;`,
+  preact: (meta, cls = meta.className) => `useImperativeHandle(forwarded, () => ref.current as ${cls}, []);`,
 };
 
 /**
@@ -78,7 +94,12 @@ export function methodPhrase(meta) {
  * @returns {string}
  */
 export function handleName(meta) {
-  const taken = new Set((meta.props ?? []).map((p) => p.name));
+  const normalizedSlots = slotSnippetNames(meta.slots ?? [], meta.props ?? []).values();
+  const taken = new Set([
+    ...(meta.props ?? []).map((p) => p.name),
+    ...(meta.slots ?? []),
+    ...normalizedSlots,
+  ]);
   let name = 'element';
   while (taken.has(name)) name = `_${name}`;
   return name;

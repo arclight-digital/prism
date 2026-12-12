@@ -17,7 +17,7 @@ const GOOD = {
   vue:     '<template>\n  <arc-button>\n    <slot />\n  </arc-button>\n</template>',
   svelte:  '<arc-button>\n  {@render children?.()}\n</arc-button>',
   angular: 'template: `<arc-button><ng-content /></arc-button>`,',
-  solid:   '<arc-button>{local.children}</arc-button>',
+  solid:   '<__el>{props.children}</__el>',
   preact:  "h('arc-button', { ...rest }, children)",
 };
 
@@ -89,9 +89,14 @@ describe('registration', () => {
   };
   const register = '@arclux/arc-ui/button';
 
+  const VALID = {
+    ...EXPECTED,
+    react: `import { ArcButton } from '${register}';\nelementClass: ArcButton,`,
+  };
+
   for (const framework of VERIFIABLE) {
     it(`${framework} passes when the wrapper registers the element`, () => {
-      expect(verifyRegistration(framework, EXPECTED[framework], meta(), register)).toBe(null);
+      expect(verifyRegistration(framework, VALID[framework], meta(), register)).toBe(null);
     });
 
     it(`${framework} reports a wrapper that registers nothing`, () => {

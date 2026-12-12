@@ -36,7 +36,10 @@ const FRAMEWORKS = {
     childrenMarker: 'children?: React.ReactNode;',
     carriesNamedSlots: true,
     namedOutlet: null,
-    registers: (register, meta) => `elementClass: ${meta.className},`,
+    registers: (register, meta) => [
+      `from '${register}';`,
+      new RegExp(`elementClass:\\s*(?:${meta.className}|${meta.className}Element|_+[\\w$]*),`),
+    ],
   },
   vue: {
     childrenMarker: '<slot />',
@@ -57,7 +60,7 @@ const FRAMEWORKS = {
     registers: (register) => `import '${register}';`,
   },
   solid: {
-    childrenMarker: '{local.children}',
+    childrenMarker: '{props.children}',
     carriesNamedSlots: true,
     namedOutlet: null,
     registers: (register) => `import '${register}';`,
@@ -96,8 +99,14 @@ export function verifyWrapper(framework, content, meta, slotIdents = new Map()) 
   // are the generators' own, so this asks whether the file came out the way the
   // rule says, rather than re-deriving a weaker rule and agreeing with itself.
   const needsChildren = spec.carriesNamedSlots ? projectsChildren(meta) : acceptsChildren(meta);
-  if (needsChildren && !content.includes(spec.childrenMarker)) {
-    missing.push({ kind: 'default' });
+  const hasChildrenProp = (meta.props ?? []).some((p) => p.name === 'children');
+  if (needsChildren) {
+    const ok = framework === 'react' && hasChildrenProp
+      ? /\bchildren\?:/.test(content)
+      : framework === 'solid' && hasChildrenProp
+        ? content.includes('prop:children={props.children}')
+        : content.includes(spec.childrenMarker);
+    if (!ok) missing.push({ kind: 'default' });
   }
 
   if (spec.namedOutlet) {
@@ -152,6 +161,13 @@ export function verifyRegistration(framework, content, meta, register) {
   const spec = FRAMEWORKS[framework];
   if (!spec || !register) return null;
   const marker = spec.registers(register, meta);
+  if (Array.isArray(marker)) {
+    for (const part of marker) {
+      const ok = part instanceof RegExp ? part.test(content) : content.includes(part);
+      if (!ok) return part instanceof RegExp ? `elementClass: ${meta.className},` : part;
+    }
+    return null;
+  }
   return content.includes(marker) ? null : marker;
 }
 
@@ -195,11 +211,21 @@ export function verifyAccessor(framework, content, binding) {
  * @param {import('./parser.js').ComponentMeta} meta
  * @returns {string|null} the marker that is missing, or null
  */
-export function verifyHandle(framework, content, meta) {
-  if (!needsHandle(meta, framework)) return null;
-  const marker = HANDLE_MARKER[framework]?.(meta);
-  if (!marker) return null;
-  return content.includes(marker) ? null : marker;
+export function verifyHandle(framework, content, meta, config = {}) {
+  if (!needsHandle(meta, framework, config)) return null;
+  const markerFn = HANDLE_MARKER[framework];
+  if (!markerFn) return null;
+  const marker = markerFn(meta);
+  if (content.includes(marker)) return null;
+  // Also accept an aliased class identifier when `meta.className` collided with
+  // `meta.pascalName` or a framework import symbol.
+  const aliased = markerFn(meta, `${meta.className}Element`);
+  if (aliased !== marker && content.includes(aliased)) return null;
+  if (framework === 'solid' && (
+    content.includes(`ref?: SolidJSX.Ref<${meta.className}>;`)
+    || content.includes(`ref?: SolidJSX.Ref<${meta.className}Element>;`)
+  )) return null;
+  return marker;
 }
 
 /**
@@ -210,9 +236,16 @@ export function verifyHandle(framework, content, meta) {
  * @returns {string}
  */
 export function describeMissingHandle(framework, meta) {
+  const methods = methodPhrase(meta);
+  if (!methods) {
+    return (
+      `${meta.tag}: the generated ${framework} wrapper exposes no handle on the element even though ` +
+      '`handles: "all"` is configured. This is a prism bug, not a component one.'
+    );
+  }
   return (
     `${meta.tag}: the generated ${framework} wrapper exposes no handle on the element, and the ` +
-    `component is driven by ${methodPhrase(meta)} — every one of those is unreachable through the ` +
+    `component is driven by ${methods} — every one of those is unreachable through the ` +
     'wrapper, with nothing to say so at build time. This is a prism bug, not a component one.'
   );
 }

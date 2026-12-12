@@ -111,6 +111,8 @@ function typeName(type) {
   return KNOWN_TYPES.has(name) ? name : 'String';
 }
 
+const SAFE_ATTR_NAME = /^[A-Za-z_:][\w:.-]*$/;
+
 /**
  * The attribute a property is reachable from, as Lit itself resolved it —
  * `false` for none, an explicit string, or the lowercased name.
@@ -118,7 +120,7 @@ function typeName(type) {
 function attributeOf(name, declaration) {
   const attribute = declaration?.attribute;
   if (attribute === false) return null;
-  if (typeof attribute === 'string') return attribute;
+  if (typeof attribute === 'string') return SAFE_ATTR_NAME.test(attribute) ? attribute : null;
   return name.toLowerCase();
 }
 
@@ -209,10 +211,51 @@ function readMethods(Ctor) {
  * @returns {{ props: import('./parser.js').PropMeta[], formAssociated: boolean,
  *   methods: string[], styles: string|null }|null}
  */
+/** Valid HTML attribute name for observedAttributes (e.g. `no-border`). */
+const VALID_ATTR_NAME = /^[a-z][a-z0-9-]*$/;
+
+/**
+ * Public writable prototype accessors (`get x()` / `set x(v)`) not declared in
+ * `elementProperties` — e.g. computed compound properties like
+ * `arc-date-range-picker.value`. Read-only getters (`validity`, `form`) are
+ * deliberately excluded because a wrapper cannot bind a write to them.
+ */
+function readWritableAccessors(Ctor, declaredNames) {
+  const found = [];
+  const seen = new Set(declaredNames);
+  let proto = Ctor.prototype;
+  while (proto && proto !== Object.prototype) {
+    if (isFrameworkBase(proto)) return found;
+    for (const name of Object.getOwnPropertyNames(proto)) {
+      if (seen.has(name) || !isPublicMethod(name)) continue;
+      let descriptor;
+      try {
+        descriptor = Object.getOwnPropertyDescriptor(proto, name);
+      } catch { continue; }
+      if (typeof descriptor?.set === 'function') {
+        seen.add(name);
+        found.push(name);
+      }
+    }
+    proto = Object.getPrototypeOf(proto);
+  }
+  return [];
+}
+
+/** Infer a Lit-style prop type name from an initial runtime value. */
+function inferPropTypeFromValue(val) {
+  if (typeof val === 'boolean') return 'Boolean';
+  if (typeof val === 'number') return 'Number';
+  if (Array.isArray(val)) return 'Array';
+  if (val && typeof val === 'object') return 'Object';
+  return 'String';
+}
+
 function readClass(Ctor) {
   let declarations;
+  let observed;
   try {
-    void Ctor.observedAttributes;
+    observed = Ctor.observedAttributes;
     declarations = Ctor.elementProperties;
   } catch {
     return null;
@@ -220,10 +263,13 @@ function readClass(Ctor) {
   if (!(declarations instanceof Map)) return null;
 
   const props = [];
+  const coveredAttrs = new Set();
   for (const [name, declaration] of declarations) {
     // Symbol-keyed properties have no attribute and no name a wrapper could
     // carry; `state: true` is internal and was never public API.
     if (typeof name !== 'string' || !VALID_PROP_NAME.test(name)) continue;
+    const attr = attributeOf(name, declaration);
+    if (attr) coveredAttrs.add(attr.toLowerCase());
     if (declaration?.state === true) continue;
     props.push({
       name,
@@ -234,7 +280,43 @@ function readClass(Ctor) {
       reflect: declaration?.reflect === true,
       values: [],
       docType: '',
-      attribute: attributeOf(name, declaration),
+      attribute: attr,
+    });
+  }
+
+  // Extra observed attributes not accounted for by `elementProperties` — e.g.
+  // negative boolean flags (`no-border`, `no-padding`) registered by helpers.
+  const extraAttributes = [];
+  if (Array.isArray(observed)) {
+    for (const attr of observed) {
+      if (typeof attr !== 'string') continue;
+      const lower = attr.toLowerCase();
+      if (VALID_ATTR_NAME.test(lower) && !coveredAttrs.has(lower) && !extraAttributes.includes(lower)) {
+        extraAttributes.push(lower);
+      }
+    }
+  }
+
+  // Public writable prototype accessors (e.g. computed `get value() / set value()`)
+  // not in `elementProperties`. Kept `attribute: null` since they are JS-only.
+  const writableAccessors = readWritableAccessors(Ctor, declarations.keys());
+  const probeInstance = writableAccessors.length > 0 ? construct(Ctor) : null;
+  for (const name of writableAccessors) {
+    let type = 'String';
+    if (probeInstance) {
+      try {
+        const v = probeInstance[name];
+        if (v !== undefined && v !== null) type = inferPropTypeFromValue(v);
+      } catch { /* keep String fallback; JSDoc @prop still overrides */ }
+    }
+    props.push({
+      name,
+      type,
+      default: '',
+      reflect: false,
+      values: [],
+      docType: '',
+      attribute: null,
     });
   }
 
@@ -244,6 +326,7 @@ function readClass(Ctor) {
     methods: readMethods(Ctor),
     defaults: readInitialValues(Ctor, props.map((p) => p.name)),
     styles: readStyles(Ctor),
+    extraAttributes,
   };
 }
 

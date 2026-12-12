@@ -42,7 +42,9 @@ describe('shadowToLight', () => {
       ':host(:not([href]):not([interactive])) .card:hover { transform: none; }',
       'arc-card',
     );
-    expect(result).toContain('.arc-card:not([data-href]):not([data-interactive]) .card:hover');
+    // Boolean presence attrs stay unprefixed so `:host([href])` and `:host(:not([href]))`
+    // match the same HTML attribute contract.
+    expect(result).toContain('.arc-card:not([href]):not([interactive]) .card:hover');
     // Regression: previously emitted invalid `.arc-card(:not(...))`
     expect(result).not.toContain('.arc-card(');
   });
@@ -355,5 +357,82 @@ describe('shadowToLight — ::slotted inside comments', () => {
     const result = shadowToLight('.btn { color: red; }\n/* trailing', tag);
     expect(result).toContain('.arc-button .btn { color: red; }');
     expect(result).toContain('/* trailing');
+  });
+});
+
+describe('shadowToLight — audit hardening', () => {
+  it('handles pathological :host(...) without catastrophic backtracking (ReDoS guard)', () => {
+    const malicious = `:host(${'[a="1"]'.repeat(2000)}) { color: red; }`;
+    const start = Date.now();
+    const result = shadowToLight(malicious, 'arc-stress');
+    const elapsed = Date.now() - start;
+    expect(elapsed).toBeLessThan(200);
+    expect(result).toContain('.arc-stress');
+  });
+
+  it('rewrites :host-context(...) and :host(.class:pseudo)', () => {
+    const r1 = shadowToLight(':host-context(.dark) .btn { color: white; }', 'arc-button');
+    expect(r1).toContain('.dark .arc-button .btn { color: white; }');
+
+    const r2 = shadowToLight(':host(.active:hover) { opacity: 0.9; }', 'arc-button');
+    expect(r2).toContain('.arc-button.active:hover { opacity: 0.9; }');
+  });
+
+  it('rewrites ::part(name) to descendant [part~="name"]', () => {
+    const result = shadowToLight('.wrapper::part(label) { font-weight: 600; }', 'arc-button');
+    expect(result).toContain('.arc-button .wrapper [part~="label"] { font-weight: 600; }');
+  });
+
+  it('does not break on braces inside CSS string literals or CSS nesting &', () => {
+    const css = `.btn::after { content: "} { "; }
+.card {
+  color: red;
+  &:hover { color: blue; }
+}`;
+    const result = shadowToLight(css, 'arc-card');
+    expect(result).toContain('content: "} { ";');
+    expect(result).toContain('&:hover { color: blue; }');
+    expect(result).not.toContain('.arc-card &:hover');
+  });
+
+  it('rewrites child custom element tags when prefix option is provided', () => {
+    const result = shadowToLight('arc-icon { width: 16px; }', 'arc-button', { prefix: 'arc' });
+    expect(result).toContain('.arc-button .arc-icon { width: 16px; }');
+  });
+
+  it('namespaces @keyframes and animation references when namespaceKeyframes is true', () => {
+    const css = `
+      @keyframes pulse { 0% { opacity: 0; } 100% { opacity: 1; } }
+      .dot { animation: pulse 2s ease-in-out infinite; animation-name: pulse; }
+    `;
+    const result = shadowToLight(css, 'arc-status', { namespaceKeyframes: true });
+    expect(result).toContain('@keyframes arc-status-pulse');
+    expect(result).toContain('animation: arc-status-pulse 2s ease-in-out infinite');
+    expect(result).toContain('animation-name: arc-status-pulse');
+  });
+});
+
+describe('shadowToLight — challenger edge cases', () => {
+  it('handles statement at-rules (@layer a, b;), nested @media in CSS Nesting, :host(*), :host(div.foo), slot:not([name])::slotted(*), and repeated animation names', () => {
+    const layered = shadowToLight('@layer base, comp;\n.btn { color: red; }', 'arc-button');
+    expect(layered).toContain('@layer base, comp;');
+    expect(layered).toContain('.arc-button .btn { color: red; }');
+
+    const nestedMedia = shadowToLight(
+      '.card { @media (max-width: 600px) { .title { color: red; } } }',
+      'arc-card',
+    );
+    expect(nestedMedia).toContain('.arc-card .card { @media (max-width: 600px) { .title { color: red; } } }');
+
+    expect(shadowToLight(':host(*) { display: block; }', 'arc-card')).toContain('.arc-card { display: block; }');
+    expect(shadowToLight(':host(div.foo) { display: grid; }', 'arc-card')).toContain('div.arc-card.foo { display: grid; }');
+    expect(shadowToLight('slot:not([name])::slotted(*) { margin: 0; }', 'arc-card')).toContain('.arc-card * { margin: 0; }');
+
+    const multiAnim = shadowToLight(
+      '@keyframes spin { from {} to {} } .el { animation: spin 1s, spin 2s; }',
+      'arc-loader',
+      { namespaceKeyframes: true },
+    );
+    expect(multiAnim).toContain('animation: arc-loader-spin 1s, arc-loader-spin 2s;');
   });
 });

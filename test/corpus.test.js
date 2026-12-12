@@ -174,7 +174,7 @@ describe('a component driven by its methods', () => {
     expect(output.svelte['arc-notice']).toContain('export function element(): ArcNotice | undefined {');
     expect(output.vue['arc-notice']).toContain('defineExpose({ element: __el });');
     expect(output.angular['arc-notice']).toContain('get element(): ArcNotice {');
-    expect(output.solid['arc-notice']).toContain('ref?: ArcNotice | ((el: ArcNotice) => void);');
+    expect(output.solid['arc-notice']).toContain('ref?: JSX.Ref<ArcNotice>;');
     expect(output.preact['arc-notice']).toContain('forwardRef<ArcNotice, NoticeProps>');
   });
 
@@ -205,7 +205,7 @@ describe('a component whose slots are all named', () => {
     // Their single outlet is the route for named-slot content too: the child
     // carries its own `slot` attribute and the browser does the assignment.
     expect(output.angular['arc-top-bar']).toContain('<ng-content />');
-    expect(output.solid['arc-top-bar']).toContain('{local.children}');
+    expect(output.solid['arc-top-bar']).toContain('{props.children}');
     expect(output.react['arc-top-bar']).toContain('children?: React.ReactNode;');
     expect(output.preact['arc-top-bar']).toContain(', children)');
   });
@@ -219,22 +219,27 @@ describe('a component whose slots are all named', () => {
 describe('a dashed custom event', () => {
   it('is reachable in every framework that has to name it', () => {
     expect(output.react['arc-top-bar']).toContain("onArcNavToggle: 'arc-nav-toggle'");
-    // Solid's `on:` namespace takes the literal hyphenated name.
-    expect(output.solid['arc-top-bar']).toContain("on:arc-nav-toggle={local.onArcNavToggle}");
+    // Solid 2 removed `on:` and lowercases camelCase `on*`, so hyphenated
+    // custom events attach through a stable ref callback + `onCleanup`.
+    expect(output.solid['arc-top-bar']).toContain("node.addEventListener('arc-nav-toggle', _onArcNavToggle);");
+    expect(output.solid['arc-top-bar']).toContain("__host.removeEventListener('arc-nav-toggle', _onArcNavToggle);");
     // Preact lowercases the part after `on`, so a plain prop cannot carry a
     // dashed name at all — the wrapper attaches a listener instead.
-    expect(output.preact['arc-top-bar']).toContain("el.addEventListener('arc-nav-toggle', fn);");
+    expect(output.preact['arc-top-bar']).toContain("['arc-nav-toggle', (e: Event) => handlersRef.current.onArcNavToggle?.(e as CustomEvent)]");
+    expect(output.preact['arc-top-bar']).toContain('el.addEventListener(name, fn)');
     // Angular needs none: the event fires natively from the host it attaches to.
     expect(output.angular['arc-top-bar']).toContain("selector: 'arc-top-bar',");
   });
 });
 
 describe('a form-associated element', () => {
-  it('gets an accessor, and commits on the change event rather than the live one', () => {
+  it('gets an accessor wired through host metadata for commit, live input, and focusout', () => {
     const out = output.angular['arc-input'];
     expect(verifyAccessor('angular', out, formBinding(byTag.get('arc-input'), cfg()))).toBe(null);
-    expect(out).toContain("this._el.addEventListener('arc-change', () => {");
-    expect(out).not.toContain("this._el.addEventListener('arc-input', () => {");
+    expect(out).toContain("'(arc-change)': '_onArcChange($event)',");
+    expect(out).toContain("'(arc-input)': '_onArcInput($event)',");
+    expect(out).toContain("'(focusout)': '_onTouchedFn()',");
+    expect(out).not.toContain('addEventListener');
   });
 
   it('binds `checked` where the control declares both', () => {
@@ -294,12 +299,10 @@ describe('a type import that stops being used', () => {
     expect(output.svelte['arc-top-bar']).toContain("import type { Snippet } from 'svelte';");
   });
 
-  it('is left out of the Solid wrapper of the same component', () => {
-    expect(output.solid['arc-notice']).toContain("import { splitProps, type Component } from 'solid-js';");
-    // The augmentation below still names the namespace; it is the import that
-    // has nothing left to refer to.
-    expect(output.solid['arc-notice']).not.toContain('type JSX');
-    expect(output.solid['arc-top-bar']).toContain('type JSX');
+  it('uses VoidComponent and omits children on the Solid wrapper of the same component', () => {
+    expect(output.solid['arc-notice']).toContain("import { omit, onCleanup, type VoidComponent } from 'solid-js';");
+    expect(output.solid['arc-notice']).not.toContain('children?: JSX.Element;');
+    expect(output.solid['arc-top-bar']).toContain('type Component');
     expect(output.solid['arc-top-bar']).toContain('children?: JSX.Element;');
   });
 });

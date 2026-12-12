@@ -223,8 +223,8 @@ describe('generateVue — two-way bindings', () => {
   it('emits update: from every event carrying the key, alongside the relay', () => {
     const content = generate(boundMeta);
     for (const [event, fn] of [['arc-input', 'onArcInput'], ['arc-change', 'onArcChange']]) {
-      expect(content).toContain(`function ${fn}(payload: CustomEvent) {`);
-      expect(content).toContain(`emit('${event}', payload);`);
+      expect(content).toContain(`function ${fn}(payload: Event) {`);
+      expect(content).toContain(`emit('${event}', ev);`);
       expect(content).toContain(`@${event}="${fn}"`);
     }
     expect(content).toContain("if ('value' in detail) emit('update:value', detail.value as number);");
@@ -232,7 +232,7 @@ describe('generateVue — two-way bindings', () => {
 
   it('leaves unbound events on the inline relay', () => {
     const content = generate({ ...boundMeta, events: ['arc-input', 'arc-focus'] });
-    expect(content).toContain(`@arc-focus="(payload: CustomEvent) => emit('arc-focus', payload)"`);
+    expect(content).toContain(`@arc-focus="(payload: Event) => emit('arc-focus', payload as CustomEvent)"`);
   });
 
   it('emits nothing extra when no detail key matches a prop', () => {
@@ -262,7 +262,7 @@ describe('generateAngular — two-way bindings', () => {
   it('feeds xChange from a host listener, with no write-back state', () => {
     const content = generate(boundMeta);
     expect(content).toContain(`'(arc-input)': '_onArcInput($event)'`);
-    expect(content).toContain('_onArcInput(event: CustomEvent) {');
+    expect(content).toContain('_onArcInput(event: Event) {');
     expect(content).toContain('this.valueChange.emit(detail.value as number);');
     // The element updates itself before dispatching and the input accessors
     // read the live DOM property, so there is no `this.value = next` write-back.
@@ -308,11 +308,13 @@ describe('generateAngular', () => {
 });
 
 describe('generateSolid', () => {
-  it('produces a .tsx file with splitProps', () => {
+  it('produces a Solid 2 .tsx file with omit and static dynamic()', () => {
     const result = generateSolid(meta, config('out/solid'), tmpDir);
     expect(result.written).toBe(true);
     const content = readFileSync(result.path, 'utf-8');
-    expect(content).toContain('splitProps');
+    expect(content).toContain("import { omit, onCleanup, type Component } from 'solid-js';");
+    expect(content).toContain("import { dynamic, isServer, type JSX } from '@solidjs/web';");
+    expect(content).toContain("const __el = dynamic(() => 'arc-button' as string, { static: true });");
     expect(content).toContain('ButtonProps');
   });
 });
@@ -370,7 +372,7 @@ describe('event wiring (regressions)', () => {
     );
     expect(content).toContain('const emit = defineEmits<{');
     expect(content).toContain(
-      `@arc-click="(payload: CustomEvent) => emit('arc-click', payload)"`,
+      `@arc-click="(payload: Event) => emit('arc-click', payload as CustomEvent)"`,
     );
   });
 
@@ -423,14 +425,16 @@ describe('event wiring (regressions)', () => {
     expect(content).not.toContain('[attr.');
   });
 
-  it('Solid exposes a typed handler prop and binds via on: namespace', () => {
+  it('Solid exposes a typed handler prop and binds via ref + addEventListener + onCleanup', () => {
     const content = readFileSync(
       generateSolid(meta, config('out/solid'), tmpDir).path,
       'utf-8',
     );
     expect(content).toContain('onArcClick?: (e: CustomEvent) => void;');
-    expect(content).toContain('on:arc-click={local.onArcClick}');
-    expect(content).toContain(`'onArcClick'`); // included in splitProps keys
+    expect(content).toContain("const _onArcClick = (e: Event) => props.onArcClick?.(e as CustomEvent);");
+    expect(content).toContain("node.addEventListener('arc-click', _onArcClick);");
+    expect(content).toContain("__host.removeEventListener('arc-click', _onArcClick);");
+    expect(content).toContain(`'onArcClick'`); // included in omit keys
   });
 
   it('Preact wires custom events through a ref + effect', () => {
@@ -440,7 +444,8 @@ describe('event wiring (regressions)', () => {
     );
     expect(content).toContain('onArcClick?: (e: CustomEvent) => void;');
     expect(content).toContain("from 'preact/hooks'");
-    expect(content).toContain(`el.addEventListener('arc-click'`);
+    expect(content).toContain("['arc-click', (e: Event) => handlersRef.current.onArcClick?.(e as CustomEvent)]");
+    expect(content).toContain('el.addEventListener(name, fn)');
     expect(content).toContain('removeEventListener');
   });
 
@@ -877,7 +882,7 @@ describe('reserved words in binding position', () => {
     hostDisplay: 'block',
   };
 
-  it('Svelte renames the local and keeps the attribute name', () => {
+  it('Svelte renames the local and preserves the element property name', () => {
     const result = generateSvelte(labelMeta, config('out/svelte'), tmpDir);
     const content = readFileSync(result.path, 'utf-8');
 
@@ -885,35 +890,34 @@ describe('reserved words in binding position', () => {
     expect(isValidBindingPattern(pattern)).toBe(true);
     expect(pattern).toContain('for: forProp');
 
-    // Interface key and attribute keep the real name; only the local moves.
+    // Interface key and element property keep the real name; only the local moves.
     expect(content).toContain('for?: string;');
-    expect(content).toContain('for={forProp}');
+    expect(content).toContain('if (forProp !== undefined) el.for = forProp;');
     expect(content).not.toMatch(/\{for\}/);
     // Write-back assigns the local, but still reads the real detail key.
     expect(content).toContain('forProp = detail.for as');
   });
 
-  it('Preact renames the local and keeps the real key in the h() props', () => {
+  it('Preact passes reserved prop names straight through rest without destructuring them', () => {
     const result = generatePreact(labelMeta, config('out/preact'), tmpDir);
     const content = readFileSync(result.path, 'utf-8');
 
     const pattern = content.match(/FunctionComponent<LabelProps> = \(\{ (.*?) \}\) =>/)[1];
     expect(isValidBindingPattern(pattern)).toBe(true);
-    expect(pattern).toContain('for: forProp');
+    // Regular props stay in `...rest` so omitted props are never defaulted to
+    // `undefined` and reserved names never appear in binding position at all.
+    expect(pattern).not.toContain('for');
 
     expect(content).toContain('for?: string;');
-    // The h() props object carries the real name — reserved words are legal
-    // object keys, so `for: forProp` is both the rename and the passthrough.
-    expect(content).toMatch(/h\('arc-label', \{ [^}]*\bfor: forProp\b/);
+    expect(content).toContain("h('arc-label', { ...rest, ref }, children)");
   });
 
-  it('Vue reads props through the props object rather than bare identifiers', () => {
+  it('Vue forwards props through a filtered computed object rather than bare identifiers', () => {
     const result = generateVue(labelMeta, config('out/vue'), tmpDir);
     const content = readFileSync(result.path, 'utf-8');
 
     expect(content).toContain('const props = withDefaults(defineProps<{');
-    expect(content).toContain(':for="props.for"');
-    expect(content).toContain(':text="props.text"');
+    expect(content).toContain('v-bind="__attrs"');
     expect(content).not.toContain(':for="for"');
   });
 
@@ -925,7 +929,7 @@ describe('reserved words in binding position', () => {
     const result = generateVue(noDefaults, config('out/vue-nd'), tmpDir);
     const content = readFileSync(result.path, 'utf-8');
     expect(content).toContain('const props = defineProps<{');
-    expect(content).toContain(':for="props.for"');
+    expect(content).toContain('v-bind="__attrs"');
   });
 
   // `this.format = undefined` / `this.contained = null` reached wrappers as the
@@ -1022,13 +1026,13 @@ describe('framework-reserved prop names', () => {
     name, type: 'String', default: '', reflect: false, values: [], docType: '',
   }));
 
-  it('flags a prop React and Preact intercept before the component sees it', () => {
-    const out = reservedCollisions(props('key', 'label'), ['react', 'preact', 'vue']);
-    expect(out).toEqual([{ prop: 'key', frameworks: ['react', 'preact'] }]);
+  it('flags a prop React, Preact, and Vue intercept before the component sees it', () => {
+    const out = reservedCollisions(props('key', 'label'), ['react', 'preact', 'vue', 'angular']);
+    expect(out).toEqual([{ prop: 'key', frameworks: ['react', 'preact', 'vue'] }]);
   });
 
   it('only reports frameworks actually being generated', () => {
-    expect(reservedCollisions(props('key'), ['vue', 'angular'])).toEqual([]);
+    expect(reservedCollisions(props('key'), ['svelte', 'angular'])).toEqual([]);
     expect(reservedCollisions(props('key'), ['react'])).toEqual([
       { prop: 'key', frameworks: ['react'] },
     ]);
@@ -1114,12 +1118,17 @@ describe('Props escape hatch (P4)', () => {
     it(`${name} narrows the blanket index signature to patterns`, () => {
       const content = gen(meta);
       expect(content).not.toContain('[key: string]: unknown;');
-      expect(content).toContain('[key: `data-${string}`]: unknown;');
-      expect(content).toContain('[key: `aria-${string}`]: unknown;');
-      expect(content).toContain('[key: `on${string}`]: unknown;');
-      // Common globals stay passable by name.
-      expect(content).toContain('class?: string;');
-      expect(content).toContain('tabindex?: number;');
+      if (name === 'Solid') {
+        // Solid 2 extends `@solidjs/web`'s typed `JSX.HTMLAttributes<...>` directly.
+        expect(content).toContain('extends Omit<JSX.HTMLAttributes<HTMLElement>,');
+      } else {
+        expect(content).toContain('[key: `data-${string}`]: unknown;');
+        expect(content).toContain('[key: `aria-${string}`]: unknown;');
+        expect(content).toContain('[key: `on${string}`]: unknown;');
+        // Common globals stay passable by name.
+        expect(content).toContain('class?: string;');
+        expect(content).toContain('tabindex?: number;');
+      }
     });
   }
 
@@ -1295,11 +1304,16 @@ describe('camelCase props reach the element as properties', () => {
     expect(c).not.toContain('[attr.');
   });
 
-  it('Solid uses the prop: namespace for them', () => {
+  it('Solid uses prop: on client and lowercase attributes on SSR without per-file module augmentation', () => {
     const c = readFileSync(generateSolid(confirm(), config('out/cc-so'), tmpDir).path, 'utf-8');
-    expect(c).toContain('prop:confirmLabel={local.confirmLabel}');
-    expect(c).toContain('heading={local.heading}');
-    expect(c).not.toContain('prop:heading');
+    expect(c).toContain('confirmlabel={props.confirmLabel}');
+    expect(c).toContain('heading={props.heading}');
+    expect(c).toContain('open={props.open}');
+    expect(c).toContain('prop:confirmLabel={props.confirmLabel}');
+    expect(c).toContain('prop:heading={props.heading}');
+    expect(c).toContain('prop:open={props.open}');
+    expect(c).not.toContain("declare module '@solidjs/web'");
+    expect(c).not.toContain("declare module 'solid-js/jsx-runtime'");
   });
 });
 
@@ -1329,8 +1343,10 @@ describe('a component with nothing to destructure', () => {
   });
 
   it('Solid and Svelte stay valid too', () => {
-    expect(readFileSync(generateSolid(bare, config('out/bare-so'), tmpDir).path, 'utf-8'))
-      .toContain('splitProps(props, [])');
+    const solid = readFileSync(generateSolid(bare, config('out/bare-so'), tmpDir).path, 'utf-8');
+    expect(solid).toContain('VoidComponent<MenuDividerProps>');
+    expect(solid).toContain('return <__el {...props} />;');
+    expect(solid).not.toContain('omit(');
     expect(readFileSync(generateSvelte(bare, config('out/bare-s'), tmpDir).path, 'utf-8'))
       .toContain('let { ...rest }: Props = $props();');
   });
@@ -1363,7 +1379,7 @@ describe('children where there is somewhere to put them', () => {
     expect(readFileSync(generateReact(noSlot, config('out/ns-r'), tmpDir).path, 'utf-8'))
       .toContain('children?: React.ReactNode;');
     expect(readFileSync(generatePreact(noSlot, config('out/ns-p'), tmpDir).path, 'utf-8'))
-      .toContain('children?: preact.ComponentChildren;');
+      .toContain('children?: ComponentChildren;');
     expect(readFileSync(generateSolid(noSlot, config('out/ns-so'), tmpDir).path, 'utf-8'))
       .toContain('children?: JSX.Element;');
   });
@@ -1570,5 +1586,249 @@ describe('inline variant: the page around the example', () => {
     writeFileSync(join(tmpDir, 'tokens.css'), ':root { --ink: navy; } body { color: var(--ink); }');
     generateHTML({ ...widget, css: ':host { display: block; }' }, { outDir: 'html', prefix: 'arc', inlineVariant: true, baseCSS: 'tokens.css' }, tmpDir);
     expect(inline()).toContain('style="color: navy; display: block"');
+  });
+});
+
+describe('wrapper audit regressions (all six frameworks)', () => {
+  const calendarMeta = {
+    tag: 'arc-calendar',
+    className: 'ArcCalendar',
+    pascalName: 'Calendar',
+    tier: 'input',
+    props: [
+      { name: 'year', type: 'Number', default: undefined, reflect: false, values: [] },
+      { name: 'use24h', type: 'Boolean', default: undefined, reflect: false, values: [] },
+      { name: 'label', type: 'String', default: "'Date'", reflect: false, values: [] },
+    ],
+    css: '',
+    template: '<div><slot name="header"></slot><slot></slot></div>',
+    slots: ['header'],
+    hasDefaultSlot: true,
+    events: ['arc-select'],
+    eventDetails: { 'arc-select': ['year'] },
+    eventTypes: { 'arc-select': 'CustomEvent<{ year: number }>' },
+    methods: [],
+    interactivity: 'interactive',
+    hostDisplay: 'block',
+  };
+
+  it('Vue preserves defaultless Boolean and Number defaults, prevents SSR boolean-false strings, and stamps named slots', () => {
+    const out = readFileSync(generateVue(calendarMeta, config('out/reg-vue'), tmpDir).path, 'utf-8');
+    // Defaultless Boolean gets explicit `undefined` in withDefaults so Vue does not coerce it to `false`.
+    expect(out).toContain('use24h: undefined,');
+    // Filtered computed skips `undefined` and prefixes `on*` / `false` with `.` for DOM prop + clean SSR.
+    expect(out).toContain("if (v !== undefined) out[/^on[^a-z]/.test(k) || v === false ? `.${k}` : k] = v;");
+    expect(out).toContain('v-bind="__attrs"');
+    // Named slot wrapper uses valid ASCII-letter tag `PrismSlot` and handles Static/Text VNodes.
+    expect(out).toContain('__stampSlot');
+    expect(out).toContain('<PrismSlot v-if="__slots[\'header\']" name="header"><slot name="header" /></PrismSlot>');
+    expect(out).not.toContain('<__Slot');
+    expect(out).toContain('vnode.type === Static');
+    // Typed @fires CustomEvent reaches defineEmits.
+    expect(out).toContain("'arc-select': [event: CustomEvent<{ year: number }>];");
+  });
+
+  it('Preact preserves element defaults (no prop destructuring), imports ComponentChildren, uses useLayoutEffect + handlersRef', () => {
+    const out = readFileSync(generatePreact(calendarMeta, config('out/reg-preact'), tmpDir).path, 'utf-8');
+    expect(out).toContain("import { h, type FunctionComponent, type ComponentChildren } from 'preact';");
+    expect(out).toContain("import { useLayoutEffect, useRef } from 'preact/hooks';");
+    expect(out).toContain('children?: ComponentChildren;');
+    expect(out).toContain('style?: string | Record<string, string | number>;');
+    expect(out).toContain('onArcSelect?: (e: CustomEvent<{ year: number }>) => void;');
+    expect(out).toContain('onArcSelect?: ((e: CustomEvent<{ year: number }>) => void) | undefined');
+    // Regular props are NOT destructured out of rest (so omitted props don't clobber defaults).
+    expect(out).toContain('({ onArcSelect, children, ...rest })');
+    expect(out).toContain('{ ...rest, ref }');
+  });
+
+  it('Solid 2 uses static dynamic(), omit(), SSR attributes, client prop:, and ref/onCleanup custom events', () => {
+    const out = readFileSync(generateSolid(calendarMeta, config('out/reg-solid'), tmpDir).path, 'utf-8');
+    expect(out).toContain("import { omit, onCleanup, type Component } from 'solid-js';");
+    expect(out).toContain("import { dynamic, isServer, type JSX } from '@solidjs/web';");
+    expect(out).not.toContain("declare module '@solidjs/web'");
+    expect(out).not.toContain("declare module 'solid-js/jsx-runtime'");
+    expect(out).toContain('year={props.year}');
+    expect(out).toContain('use24h={props.use24h}');
+    expect(out).toContain('prop:year={props.year}');
+    expect(out).toContain('prop:use24h={props.use24h}');
+    expect(out).toContain("node.addEventListener('arc-select', _onArcSelect);");
+    expect(out).toContain("__host.removeEventListener('arc-select', _onArcSelect);");
+    expect(out).toContain('extends Omit<JSX.HTMLAttributes<HTMLElement>,');
+    expect(out).toContain('onArcSelect?: (e: CustomEvent<{ year: number }>) => void;');
+  });
+
+  it('Solid 2 uses VoidComponent and omits unused omit/isServer/onCleanup when component has 0 props/events/children', () => {
+    const bare = {
+      ...calendarMeta,
+      tag: 'arc-spacer',
+      className: 'ArcSpacer',
+      pascalName: 'Spacer',
+      props: [],
+      events: [],
+      eventDetails: {},
+      eventTypes: {},
+      slots: [],
+      hasDefaultSlot: false,
+      noDefaultSlot: true,
+    };
+    const out = readFileSync(generateSolid(bare, config('out/reg-solid-bare'), tmpDir).path, 'utf-8');
+    expect(out).toContain("import { type VoidComponent } from 'solid-js';");
+    expect(out).toContain("import { dynamic, type JSX } from '@solidjs/web';");
+    expect(out).toContain('return <__el {...props} />;');
+    expect(out).not.toContain('omit');
+    expect(out).not.toContain('isServer');
+  });
+
+  it('Svelte routes defaultless props through guarded $effect so constructor defaults survive', () => {
+    const out = readFileSync(generateSvelte(calendarMeta, config('out/reg-svelte'), tmpDir).path, 'utf-8');
+    expect(out).toContain('if (year !== undefined) el.year = year;');
+    expect(out).toContain('if (use24h !== undefined) el.use24h = use24h;');
+    expect(out).toContain("'onarc-select'?: (e: CustomEvent<{ year: number }>) => void;");
+    // Static string default stays directly in markup.
+    expect(out).toContain('{label}');
+  });
+
+  it('React uses namespace import, does not synthesize downgraded onClick, enriches React props, and supports useClient', () => {
+    const out = readFileSync(
+      generateReact(calendarMeta, { ...config('out/reg-react'), useClient: true }, tmpDir).path,
+      'utf-8',
+    );
+    expect(out).toContain("'use client';\n");
+    expect(out).toContain("import * as React from 'react';");
+    expect(out.indexOf("'use client';")).toBeLessThan(out.indexOf("import * as React from 'react';"));
+    expect(out).not.toContain("onClick: 'click' as EventName<Event>");
+    expect(out).toContain("onArcSelect: 'arc-select' as EventName<CustomEvent<{ year: number }>>,");
+    expect(out).toContain('className?: string;');
+    expect(out).toContain('[key: `data-${string}`]: unknown;');
+  });
+
+  it('Angular emits AOT-safe boolean/number transforms preserving undefined and honors handles: all', () => {
+    const out = readFileSync(
+      generateAngular(calendarMeta, { ...config('out/reg-angular'), handles: 'all' }, tmpDir).path,
+      'utf-8',
+    );
+    expect(out).toContain('function _booleanAttr(');
+    expect(out).toContain('function _numberAttr(');
+    expect(out).toContain('@Input({ transform: _numberAttr }) set year(value: number | undefined)');
+    expect(out).toContain('@Input({ transform: _booleanAttr }) set use24h(value: boolean | undefined)');
+    expect(out).toContain('if (value !== undefined) this._el.year = value;');
+    expect(out).toContain('get element(): ArcCalendar {');
+  });
+});
+
+describe('challenger-verified edge cases across all six frameworks', () => {
+  it('handles `on*` props (`onLabel`, `online`), non-HTML boolean defaults, and `Array`/`Object` defaults safely', () => {
+    const toggleMeta = {
+      tag: 'arc-toggle',
+      className: 'ArcToggle',
+      pascalName: 'Toggle',
+      tier: 'input',
+      props: [
+        { name: 'pill', type: 'Boolean', default: 'false', reflect: true, values: [] },
+        { name: 'disabled', type: 'Boolean', default: 'false', reflect: true, values: [] },
+        { name: 'onLabel', type: 'String', default: "'On'", reflect: false, values: [] },
+        { name: 'online', type: 'Boolean', default: 'false', reflect: false, values: [] },
+        { name: 'config', type: 'Object', default: '{}', reflect: false, values: [] },
+      ],
+      css: '',
+      template: '<slot></slot>',
+      slots: [],
+      hasDefaultSlot: true,
+      events: [],
+      eventDetails: {},
+      methods: [],
+      interactivity: 'interactive',
+      hostDisplay: 'inline-flex',
+    };
+
+    // Svelte: non-HTML booleans (`pill`), `Object` (`config`), and `on*` props route via `$effect`;
+    // standard HTML boolean `disabled` stays an attribute for clean SSR.
+    const svelte = readFileSync(generateSvelte(toggleMeta, config('out/ch-sv'), tmpDir).path, 'utf-8');
+    expect(svelte).toContain('if (pill !== undefined) el.pill = pill;');
+    expect(svelte).toContain('if (onLabel !== undefined) el.onLabel = onLabel;');
+    expect(svelte).toContain('if (online !== undefined) el.online = online;');
+    expect(svelte).toContain('if (config !== undefined) el.config = config;');
+    expect(svelte).toContain('{disabled}');
+
+    // Preact: `onLabel` & `online` are destructured out of `rest` and assigned via `useLayoutEffect`.
+    const preact = readFileSync(generatePreact(toggleMeta, config('out/ch-pr'), tmpDir).path, 'utf-8');
+    expect(preact).toContain('({ onLabel, online, children, ...rest })');
+    expect(preact).toContain('if (onLabel !== undefined) el.onLabel = onLabel;');
+    expect(preact).toContain('if (online !== undefined) el.online = online;');
+  });
+
+  it('handles colliding component/class names (`Dynamic`, `Modal` where className === pascalName) and `children`/`el`/`detail`/`$foo` props', () => {
+    const dynamicMeta = {
+      tag: 'arc-dynamic',
+      className: 'Dynamic',
+      pascalName: 'Dynamic',
+      tier: 'content',
+      props: [
+        { name: 'children', type: 'String', default: "''", reflect: false, values: [] },
+        { name: 'el', type: 'String', default: undefined, reflect: false, values: [] },
+        { name: 'detail', type: 'String', default: "''", reflect: false, values: [] },
+        { name: '$token', type: 'String', default: "''", reflect: false, values: [] },
+      ],
+      css: '',
+      template: '<slot></slot>',
+      slots: [],
+      hasDefaultSlot: true,
+      events: ['arc-change'],
+      eventDetails: { 'arc-change': ['detail'] },
+      methods: ['refresh'],
+      interactivity: 'interactive',
+      hostDisplay: 'block',
+    };
+
+    const solid = readFileSync(generateSolid(dynamicMeta, config('out/ch-so-dyn'), tmpDir).path, 'utf-8');
+    expect(solid).toContain("import { dynamic, isServer, type JSX } from '@solidjs/web';");
+    expect(solid).toContain("import type { Dynamic as DynamicElement } from '@arclux/arc-ui/dynamic';");
+    expect(solid).toContain("const __el = dynamic(() => 'arc-dynamic' as string, { static: true });");
+    expect(solid).toContain('prop:children={props.children}');
+    expect(solid).toContain('prop:$token={props.$token}');
+    expect(solid).not.toContain(' $token={props.$token}');
+    expect(solid).toContain('ref?: JSX.Ref<DynamicElement>;');
+
+    const react = readFileSync(generateReact(dynamicMeta, config('out/ch-re-dyn'), tmpDir).path, 'utf-8');
+    expect(react).toContain("import { Dynamic as DynamicElement } from '@arclux/arc-ui/dynamic';");
+    expect(react).toContain('elementClass: DynamicElement,');
+
+    const svelte = readFileSync(generateSvelte(dynamicMeta, config('out/ch-sv-dyn'), tmpDir).path, 'utf-8');
+    // No duplicate `children` in destructuring, `$token` renamed safely, `el`/`detail` locals disambiguated!
+    expect(svelte).not.toContain('children, children');
+    expect(svelte).toContain('$token: tokenProp');
+    expect(svelte).toContain('const __host = __el');
+    expect(svelte).toContain('const __detail =');
+
+    const preact = readFileSync(generatePreact(dynamicMeta, config('out/ch-pr-dyn'), tmpDir).path, 'utf-8');
+    expect(preact).toContain("import type { Dynamic as DynamicElement } from '@arclux/arc-ui/dynamic';");
+    expect(preact).not.toContain('type ComponentChildren');
+  });
+
+  it('drops unsafe/unscoped container defaults and blank numeric defaults in typedDefault', () => {
+    const trickyMeta = {
+      tag: 'arc-tricky',
+      className: 'ArcTricky',
+      pascalName: 'Tricky',
+      tier: 'data',
+      props: [
+        { name: 'items', type: 'Array', default: '[DEFAULT_ITEM]', reflect: false, values: [] },
+        { name: 'count', type: 'Number', default: '""', reflect: false, values: [] },
+        { name: 'range', type: 'Object', default: '{}', reflect: false, values: [], docType: '{ min: number; max: number }' },
+        { name: 'level', type: 'Number', default: '0', reflect: false, values: [], docType: '1 | 2 | 3' },
+      ],
+      css: '',
+      template: '<slot></slot>',
+      slots: [],
+      hasDefaultSlot: true,
+      events: [],
+      eventDetails: {},
+      methods: [],
+      interactivity: 'static',
+      hostDisplay: 'block',
+    };
+    const vue = readFileSync(generateVue(trickyMeta, config('out/ch-vue-tricky'), tmpDir).path, 'utf-8');
+    expect(vue).not.toContain('DEFAULT_ITEM');
+    expect(vue).not.toContain('withDefaults(');
   });
 });

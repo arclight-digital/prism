@@ -46,7 +46,7 @@ const RENDERS_CHILDREN = {
   vue:     { gen: generateVue,     marker: '<slot />' },
   svelte:  { gen: generateSvelte,  marker: '{@render children?.()}' },
   angular: { gen: generateAngular, marker: '<ng-content />' },
-  solid:   { gen: generateSolid,   marker: '{local.children}' },
+  solid:   { gen: generateSolid,   marker: '{props.children}' },
   preact:  { gen: generatePreact,  marker: ', children)' },
 };
 
@@ -224,10 +224,17 @@ describe('every wrapper registers the element it wraps', () => {
     expect(out).toContain('elementClass: ArcThing,');
   });
 
-  it('Angular states that its class import is type-only', () => {
-    // The bare import above is what registers; marking the other one `import
-    // type` says the elision is intended rather than load-bearing.
-    const out = readFileSync(generateAngular(parse(body), cfg('out/reg-a2'), tmpDir).path, 'utf-8');
+  it('Angular states that its class import is type-only when _el is needed, and omits it on 0-prop components', () => {
+    // A 0-prop component without handle/CVA omits `_el` and `import type` so
+    // `noUnusedLocals` passes cleanly.
+    const bare = readFileSync(generateAngular(parse(body), cfg('out/reg-a2'), tmpDir).path, 'utf-8');
+    expect(bare).toContain("import '@arclux/arc-ui/thing';");
+    expect(bare).not.toContain('_el');
+    expect(bare).not.toContain('import type { ArcThing }');
+
+    // When props exist, the bare import registers and `import type` types `_el`.
+    const withProp = `static properties = { label: { type: String } };\n${body}`;
+    const out = readFileSync(generateAngular(parse(withProp), cfg('out/reg-a3'), tmpDir).path, 'utf-8');
     expect(out).toContain("import type { ArcThing } from '@arclux/arc-ui/thing';");
   });
 });

@@ -41,7 +41,9 @@ export function deriveBindings(meta, config = {}) {
   const excluded = new Set(rule?.exclude ?? []);
   const propNames = new Set(meta.props.map((p) => p.name));
 
+  const declaredEvents = meta.events ? new Set(meta.events) : null;
   for (const [event, keys] of Object.entries(meta.eventDetails ?? {})) {
+    if (declaredEvents && !declaredEvents.has(event)) continue;
     const writes = meta.eventWrites?.[event] ?? {};
     const byProp = new Map();
     for (const key of keys) {

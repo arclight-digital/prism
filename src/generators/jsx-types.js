@@ -7,10 +7,10 @@
  *
  * The base attribute set is per framework, and that is where the content is:
  * one shared shape would type `className` for Solid (where it does nothing)
- * and omit `on:` — Solid's event directive, and the only way to reach a
- * custom event from JSX with no ref. Preact's `on${string}` stays loose for
- * the opposite reason: Preact lowercases handler names, so a dashed event
- * isn't reachable from a plain prop at all.
+ * and miss Solid 2's `prop:` property bindings and `HTMLAttributes` `class`
+ * array/object form. Preact's `on${string}` stays loose because Preact
+ * lowercases handler names, so a dashed event isn't reachable from a plain
+ * prop at all.
  *
  * The activation instruction written into each file's header is load-bearing:
  * a tsconfig `types` entry and a `/// <reference types=…>` both look right and
@@ -21,7 +21,7 @@
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { HEADER, claimOutput } from './header.js';
-import { tsType } from './types.js';
+import { tsType, customEventType } from './types.js';
 
 /* Shared across all three: every framework passes data-* and aria-* through
    untouched, and none of them validates the value. */
@@ -42,10 +42,10 @@ const TARGETS = {
     base: [
       '  children?: unknown;',
       '  key?: string | number | null;',
-      '  ref?: unknown;',
+      '  ref?: { current: HTMLElement | null } | ((el: HTMLElement | null) => void) | null;',
       '  class?: string;',
       '  className?: string;',
-      '  style?: unknown;',
+      '  style?: string | Record<string, string | number>;',
       '  id?: string;',
       '  slot?: string;',
       '  part?: string;',
@@ -60,17 +60,17 @@ const TARGETS = {
   preact: {
     file: 'preact-jsx.d.ts',
     module: 'preact',
-    label: 'Preact 10',
+    label: 'Preact 10/11',
     /* Preact sets a DOM property when one exists and falls back to an attribute,
        so both spellings of class and tabindex are real. `on${string}` is
        deliberately loose — see the note at the top of this file. */
     base: [
       '  children?: unknown;',
       '  key?: string | number | null;',
-      '  ref?: unknown;',
+      '  ref?: { current: HTMLElement | null } | ((el: HTMLElement | null) => void) | null;',
       '  class?: string;',
       '  className?: string;',
-      '  style?: unknown;',
+      '  style?: string | Record<string, string | number>;',
       '  id?: string;',
       '  slot?: string;',
       '  part?: string;',
@@ -86,39 +86,20 @@ const TARGETS = {
   },
   solid: {
     file: 'solid-jsx.d.ts',
-    /* `solid-js/jsx-runtime`, not `solid-js` — the same distinction the Solid
-       wrapper generator gets wrong at its peril. Under `jsxImportSource:
-       "solid-js"` TypeScript resolves JSX.IntrinsicElements through the
-       jsx-runtime entry; augmenting the main entry declares a second, unrelated
-       JSX namespace that nothing consults, with no diagnostic. */
-    module: 'solid-js/jsx-runtime',
-    label: 'Solid 1',
-    /* Solid's is the base set carrying real information. `on:` binds a listener
-       by exact event name, which is how `arc-change` is reached from JSX with no
-       ref; `prop:` forces a DOM property rather than an attribute, which is how
-       an array or object reaches a component that declares one; `attr:` forces
-       the other direction. None of the three exists in React or Preact, and
-       `classList` is Solid's own. */
-    base: [
-      '  children?: unknown;',
-      '  ref?: unknown;',
-      '  class?: string;',
-      '  classList?: Record<string, boolean | undefined>;',
-      '  style?: unknown;',
-      '  id?: string;',
-      '  slot?: string;',
-      '  part?: string;',
-      '  hidden?: boolean;',
-      '  title?: string;',
-      '  role?: string;',
-      '  tabindex?: number | string;',
-      OPEN_ATTRS,
-      '  [directive: `on:${string}`]: unknown;',
-      '  [directive: `oncapture:${string}`]: unknown;',
-      '  [directive: `prop:${string}`]: unknown;',
-      '  [directive: `attr:${string}`]: unknown;',
-      '  [directive: `use:${string}`]: unknown;',
-      '  [attr: `on${string}`]: unknown;',
+    /* Solid 2 moved DOM/JSX types from `solid-js/jsx-runtime` into `@solidjs/web`
+       (under `jsxImportSource: "@solidjs/web"`). Augmenting `@solidjs/web`
+       merges directly into Solid 2's JSX.IntrinsicElements under both
+       `"jsx": "preserve"` and `"jsx": "react-jsx"`. */
+    module: '@solidjs/web',
+    label: 'Solid 2',
+    imports: ["import type { JSX as SolidJSX } from '@solidjs/web';"],
+    baseTypeExpr: 'SolidJSX.HTMLAttributes<HTMLElement>',
+    note: [
+      '// Solid 2 requires `"jsxImportSource": "@solidjs/web"`. Legacy `on:`,',
+      '// `attr:`, `bool:`, `use:`, and `classList` directives were removed in',
+      '// Solid 2 — use `prop:<name>` for direct DOM properties, `class` arrays/',
+      '// objects for conditional classes, and a `ref` callback calling',
+      '// `addEventListener` for hyphenated custom events (or use the Solid wrapper).',
     ],
   },
 };
@@ -140,9 +121,28 @@ function jsxType(prop) {
   return tsType(prop);
 }
 
-/** An interface key, quoted only when it has to be. */
+/** An interface key, quoted and escaped only when it has to be. */
 function key(name) {
-  return /^[A-Za-z_$][\w$]*$/.test(name) ? name : `'${name}'`;
+  return /^[A-Za-z_$][\w$]*$/.test(name)
+    ? name
+    : `'${name.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+}
+
+/**
+ * The named (non-index-signature) keys present on each target's base type.
+ * Whenever a component declares a prop sharing one of these names (e.g.
+ * `title`, `role`, `hidden`, `tabIndex`), the element entry omits the
+ * colliding keys from BaseAttributes before intersecting so incompatible types
+ * never collapse to `never`.
+ */
+function baseNamedKeys(target) {
+  if (!target.base) return null;
+  const keys = new Set();
+  for (const line of target.base) {
+    const m = line.match(/^\s*([A-Za-z_$][\w$]*)\??:/);
+    if (m) keys.add(m[1]);
+  }
+  return keys;
 }
 
 /**
@@ -152,7 +152,7 @@ function key(name) {
  * not kebab-case), and the camelCase form sets the DOM property. Typing only
  * one makes the other a compile error against an element that handles it fine.
  */
-function elementMembers(meta, indent) {
+function elementMembers(meta, framework, indent) {
   const lines = [];
   const seen = new Set();
   for (const prop of meta.props) {
@@ -165,8 +165,36 @@ function elementMembers(meta, indent) {
       seen.add(prop.name);
       lines.push(`${indent}${key(prop.name)}?: ${type};`);
     }
+    if (framework === 'solid') {
+      const propKey = `prop:${prop.name}`;
+      if (!seen.has(propKey)) {
+        seen.add(propKey);
+        lines.push(`${indent}${key(propKey)}?: ${tsType(prop)};`);
+      }
+    }
   }
-  return lines;
+  // Extra observed attributes discovered outside `elementProperties`
+  // (e.g. negative boolean flags like `no-border` in `observedAttributes`).
+  for (const attr of meta.extraAttributes ?? []) {
+    if (!seen.has(attr)) {
+      seen.add(attr);
+      lines.push(`${indent}${key(attr)}?: boolean;`);
+    }
+  }
+  // Typed custom event bindings where the framework supports them directly on
+  // custom elements. (Solid 2 removed `on:` and lowercases camelCase `on*`, so
+  // hyphenated Lit events are bound via `ref` + `addEventListener` or wrappers.)
+  for (const ev of meta.events ?? []) {
+    const evType = customEventType(meta, ev);
+    if (framework === 'react') {
+      const k = `on${ev}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        lines.push(`${indent}${key(k)}?: (e: ${evType}) => void;`);
+      }
+    }
+  }
+  return { lines, seen };
 }
 
 /** The header block that says how to actually apply the file. */
@@ -178,6 +206,7 @@ function activation(target, packageName, typesDir) {
     `// Opt-in JSX typings for using these custom elements directly in ${target.label}`,
     '// — no wrapper. The wrapper package is the other supported path; both are.',
     '//',
+    ...(target.note ? [...target.note, '//'] : []),
     '// Add this file to your program. Either in tsconfig:',
     '//',
     `//   { "include": ["src", "node_modules/${published}"] }`,
@@ -194,6 +223,7 @@ function activation(target, packageName, typesDir) {
     '// every tag stays untyped, and there is no diagnostic. A `files` entry',
     '// pointing outside the consuming project is a third silent no-op.',
     '',
+    ...(target.imports ?? []),
     // Makes the file a module, which is what a `declare module` augmentation
     // requires; without it the block below declares a new module instead of
     // augmenting the framework's.
@@ -221,8 +251,14 @@ export function generateJSXTypes(metas, config, root) {
   // outDir — `packages/web-components/types` is shipped as `<pkg>/types`.
   const typesDir = basename(config.outDir);
   // Named from the prefix, like everything else prism emits — a project whose
-  // components are `<ui-button>` gets `UiBaseAttributes`.
-  const baseType = `${config.prefix.charAt(0).toUpperCase()}${config.prefix.slice(1)}BaseAttributes`;
+  // components are `<ui-button>` gets `UiBaseAttributes`, and a hyphenated
+  // prefix like `my-ui` gets `MyUiBaseAttributes`.
+  const pascalPrefix = config.prefix
+    .split('-')
+    .filter(Boolean)
+    .map((s) => s.charAt(0).toUpperCase() + s.slice(1))
+    .join('');
+  const baseType = `${pascalPrefix}BaseAttributes`;
 
   // Sorted by tag: these files are one long list, and the order components
   // happen to be discovered in would otherwise churn the diff on every rename.
@@ -241,24 +277,35 @@ export function generateJSXTypes(metas, config, root) {
     }
     mkdirSync(outDir, { recursive: true });
 
+    const baseDecl = target.baseTypeExpr
+      ? [`type ${baseType} = ${target.baseTypeExpr};`]
+      : [`type ${baseType} = {`, ...target.base, '};'];
     const lines = [
       ...activation(target, packageName, typesDir),
-      `type ${baseType} = {`,
-      ...target.base,
-      '};',
+      ...baseDecl,
       '',
       `declare module '${target.module}' {`,
       '  namespace JSX {',
       '    interface IntrinsicElements {',
     ];
 
+    const namedBase = baseNamedKeys(target);
     for (const meta of elements) {
-      const members = elementMembers(meta, '        ');
+      const { lines: members, seen } = elementMembers(meta, framework, '        ');
       if (members.length === 0) {
         lines.push(`      '${meta.tag}': ${baseType};`);
         continue;
       }
-      lines.push(`      '${meta.tag}': ${baseType} & {`);
+      // When `base` is an imported framework interface (`namedBase === null`,
+      // e.g. Solid 2's `HTMLAttributes`), omit every non-namespaced member key
+      // so any overlap with standard HTML attributes never collapses to `never`.
+      const colliding = namedBase
+        ? [...seen].filter((k) => namedBase.has(k))
+        : [...seen].filter((k) => !k.startsWith('data-') && !k.startsWith('aria-') && !k.startsWith('prop:'));
+      const baseExpr = colliding.length > 0
+        ? `Omit<${baseType}, ${colliding.map((k) => `'${k.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`).join(' | ')}>`
+        : baseType;
+      lines.push(`      '${meta.tag}': ${baseExpr} & {`);
       lines.push(...members);
       lines.push('      };');
     }

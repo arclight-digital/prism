@@ -19,6 +19,32 @@ const FRAMEWORK_SECTIONS = ['react', 'vue', 'svelte', 'angular', 'solid', 'preac
 /** Fields an `acknowledge` entry may carry. */
 const ACK_FIELDS = new Set(['code', 'tag', 'prop', 'note']);
 
+/** Valid prefix for custom element tags and generated identifiers. */
+const VALID_PREFIX = /^[a-z][a-z0-9-]*$/;
+
+/** Valid tier directory name — single segment, no path traversal. */
+const VALID_TIER = /^[A-Za-z0-9_-]+$/;
+
+/** Known keys in the top-level and per-section configs, for stale-key warnings. */
+const KNOWN_TOP_KEYS = new Set([
+  'prefix', 'components', 'tiers', 'ignore', 'interactivity', 'barrelExclude',
+  'bindings', 'acknowledge', 'propsFrom', 'formAssociated', 'formValue',
+  'runtime', 'jsxTypes', 'handles', 'wcBarrels',
+  'react', 'vue', 'svelte', 'angular', 'solid', 'preact', 'html', 'css',
+  // Internal normalized keys
+  'unknownAcknowledgeCodes', 'unknownConfigKeys',
+]);
+const KNOWN_SECTION_KEYS = {
+  react: new Set(['outDir', 'wcPackage', 'barrels', 'packageJson', 'exportsMode', 'useClient', 'handles', 'prefix', 'bindings', 'formValue']),
+  vue: new Set(['outDir', 'wcPackage', 'barrels', 'packageJson', 'exportsMode', 'handles', 'prefix', 'bindings', 'formValue']),
+  svelte: new Set(['outDir', 'wcPackage', 'barrels', 'packageJson', 'exportsMode', 'handles', 'prefix', 'bindings', 'formValue']),
+  angular: new Set(['outDir', 'wcPackage', 'barrels', 'packageJson', 'exportsMode', 'secondaryEntryPoints', 'barrelExclude', 'handles', 'prefix', 'bindings', 'formValue']),
+  solid: new Set(['outDir', 'wcPackage', 'barrels', 'packageJson', 'exportsMode', 'handles', 'prefix', 'bindings', 'formValue']),
+  preact: new Set(['outDir', 'wcPackage', 'barrels', 'packageJson', 'exportsMode', 'handles', 'prefix', 'bindings', 'formValue']),
+  html: new Set(['outDir', 'baseCSS', 'pageCSS', 'inlineVariant', 'prefix', 'bindings', 'formValue']),
+  css: new Set(['outDir', 'baseCSS', 'emitBaseCSS', 'prefix', 'bindings', 'formValue']),
+};
+
 /**
  * Normalize config — apply defaults for optional fields so downstream
  * code never has to null-check.
@@ -36,6 +62,11 @@ export function normalizeConfig(config) {
   }
   if (config.tiers !== undefined && !Array.isArray(config.tiers)) {
     throw new Error('prism: config.tiers must be an array of tier directory names');
+  }
+  for (const tier of config.tiers ?? []) {
+    if (typeof tier !== 'string' || !VALID_TIER.test(tier)) {
+      throw new Error(`prism: config.tiers entry "${tier}" must be a single directory name (no path separators or "..")`);
+    }
   }
 
   // Classification overrides. Validated eagerly and loudly: a misspelt level or
@@ -206,9 +237,19 @@ export function normalizeConfig(config) {
     }
   }
 
+  if (config.prefix !== undefined && (typeof config.prefix !== 'string' || !VALID_PREFIX.test(config.prefix))) {
+    throw new Error(`prism: config.prefix "${config.prefix}" must start with a lowercase letter and contain only [a-z0-9-]`);
+  }
   config.prefix = config.prefix || 'arc';
+  if (config.ignore !== undefined && (!Array.isArray(config.ignore) || config.ignore.some((p) => typeof p !== 'string'))) {
+    throw new Error('prism: config.ignore must be an array of string patterns');
+  }
   config.ignore = config.ignore || [];
   config.tiers = config.tiers || [];
+
+  if (config.handles !== undefined && config.handles !== 'methods' && config.handles !== 'all') {
+    throw new Error(`prism: config.handles is "${config.handles}" — must be "methods" or "all"`);
+  }
 
   // Resolve properties from the class rather than the file that declares it.
   // Deliberately opt-in: reading `Ctor.elementProperties` means importing the
@@ -302,15 +343,48 @@ export function normalizeConfig(config) {
     }
   }
 
-  // Propagate prefix, bindings and form-value overrides to each framework
-  // config section
+  // Validate enabled output sections and propagate shared settings.
   for (const key of [...FRAMEWORK_SECTIONS, 'html', 'css']) {
-    if (config[key]) {
-      config[key].prefix = config.prefix;
-      config[key].bindings = config.bindings;
-      config[key].formValue = config.formValue;
+    if (config[key] === undefined || config[key] === false) continue;
+    if (typeof config[key] !== 'object' || config[key] === null || Array.isArray(config[key])) {
+      throw new Error(`prism: config.${key} must be an object with an "outDir" path`);
+    }
+    if (typeof config[key].outDir !== 'string' || config[key].outDir.trim().length === 0) {
+      throw new Error(`prism: config.${key}.outDir is required and must be a non-empty path string`);
+    }
+    if (config[key].handles !== undefined && config[key].handles !== 'methods' && config[key].handles !== 'all') {
+      throw new Error(`prism: config.${key}.handles is "${config[key].handles}" — must be "methods" or "all"`);
+    }
+    if (key === 'angular' && config[key].secondaryEntryPoints) {
+      const normOut = config[key].outDir.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+      if (!normOut || normOut === '.' || normOut === '..' || !normOut.includes('/')) {
+        throw new Error(
+          'prism: config.angular.outDir must sit inside a package directory (e.g. "packages/angular/src") when secondaryEntryPoints is enabled'
+        );
+      }
+      config[key].barrelExclude = config.barrelExclude;
+    }
+    config[key].prefix = config.prefix;
+    config[key].bindings = config.bindings;
+    config[key].formValue = config.formValue;
+    if (FRAMEWORK_SECTIONS.includes(key) && config[key].handles === undefined && config.handles !== undefined) {
+      config[key].handles = config.handles;
     }
   }
+
+  // Record unrecognised config keys (e.g. legacy `html.tokensJS`) as advisory
+  // warnings rather than fatal errors so older configs keep running.
+  const unknownConfigKeys = [];
+  for (const key of Object.keys(config)) {
+    if (!KNOWN_TOP_KEYS.has(key)) unknownConfigKeys.push(key);
+  }
+  for (const [section, allowed] of Object.entries(KNOWN_SECTION_KEYS)) {
+    if (!config[section] || typeof config[section] !== 'object') continue;
+    for (const key of Object.keys(config[section])) {
+      if (!allowed.has(key)) unknownConfigKeys.push(`${section}.${key}`);
+    }
+  }
+  config.unknownConfigKeys = unknownConfigKeys;
 
   return config;
 }
@@ -354,7 +428,7 @@ export function discoverComponents(config, root) {
   for (const tier of config.tiers) {
     const tierDir = join(componentsDir, tier);
     try {
-      const entries = readdirSync(tierDir);
+      const entries = readdirSync(tierDir).sort();
       for (const entry of entries) {
         if (!entry.endsWith('.js')) continue;
         const fullPath = join(tierDir, entry);

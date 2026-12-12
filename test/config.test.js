@@ -423,3 +423,42 @@ describe('config.acknowledge', () => {
       .toThrow(/\.note must be a string/);
   });
 });
+
+describe('normalizeConfig — audit hardening', () => {
+  it('rejects invalid prefix, path-traversal tier names, and invalid handles option', () => {
+    expect(() => normalizeConfig({ components: 'src', tiers: ['input'], prefix: 'Bad_Prefix' })).toThrow(/prefix/);
+    expect(() => normalizeConfig({ components: 'src', tiers: ['../etc'] })).toThrow(/tiers/);
+    expect(() => normalizeConfig({ components: 'src', tiers: ['input'], handles: 'bogus' })).toThrow(/handles/);
+  });
+
+  it('records unknown top-level config keys and propagates handles, useClient, and secondaryEntryPoints', () => {
+    const c = normalizeConfig({
+      components: 'src',
+      tiers: ['input'],
+      handles: 'all',
+      wcBarrels: false,
+      unknownFlag: 123,
+      react: { outDir: 'out/react', wcPackage: '@x/wc', useClient: true },
+      angular: { outDir: 'out/ng', wcPackage: '@x/wc', secondaryEntryPoints: true },
+    });
+    expect(c.unknownConfigKeys).toEqual(['unknownFlag']);
+    expect(c.wcBarrels).toBe(false);
+    expect(c.react.handles).toBe('all');
+    expect(c.react.useClient).toBe(true);
+    expect(c.angular.handles).toBe('all');
+    expect(c.angular.secondaryEntryPoints).toBe(true);
+  });
+});
+
+describe('normalizeConfig — challenger validation guards', () => {
+  it('rejects string config.ignore, missing section outDir, invalid section handles, and root-level angular secondaryEntryPoints outDir', () => {
+    expect(() => normalizeConfig({ components: 'src', tiers: ['input'], ignore: '*.register.js' })).toThrow(/ignore/);
+    expect(() => normalizeConfig({ components: 'src', tiers: ['input'], react: {} })).toThrow(/outDir/);
+    expect(() => normalizeConfig({ components: 'src', tiers: ['input'], react: { outDir: 'out', handles: 'nope' } })).toThrow(/handles/);
+    expect(() => normalizeConfig({
+      components: 'src',
+      tiers: ['input'],
+      angular: { outDir: '.', secondaryEntryPoints: true },
+    })).toThrow(/package directory/);
+  });
+});

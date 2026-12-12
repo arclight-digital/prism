@@ -1,131 +1,44 @@
 /**
  * Shared shadow DOM → light DOM CSS transformation logic.
- * Used by both css-gen.js and html-gen.js.
+ * Used by both css.js and html.js.
  */
 
 /**
  * Convert shadow DOM CSS to light DOM CSS.
  *
- * Handles :host() selectors with attributes, pseudo-classes, pseudo-elements,
- * :not() negations, and scopes unqualified inner selectors under the component class.
+ * Handles :host(), :host-context(), ::slotted(), ::part(), optional descendant
+ * custom-element tag rewriting, optional @keyframes namespacing, and scopes
+ * unqualified inner selectors under the component class.
  *
  * @param {string} css - raw shadow DOM CSS
  * @param {string} tag - component tag name (e.g. 'arc-button')
+ * @param {{ prefix?: string, namespaceKeyframes?: boolean }} [opts]
  * @returns {string}
  */
-export function shadowToLight(css, tag) {
+export function shadowToLight(css, tag, opts = {}) {
   let result = css;
 
   // --- ::slotted(<compound>) → light-DOM equivalent ---
-  // ::slotted styles content projected into a slot. Once the shadow boundary is
-  // gone that pseudo-element matches nothing, so passing it through verbatim
-  // silently drops the styles. Projected nodes are light-DOM children of the
-  // host (named slots carry a matching `slot="X"` attribute), so rewrite to the
-  // flattened selector and let the scoping pass below re-home it under `.tag`.
   // Runs first so a preceding `:host(...)` compound is still handled below.
-  //
-  //   slot[name="x"]::slotted(SEL) → SEL[slot="x"]   (or [slot="x"] for `*`)
-  //   slot::slotted(SEL)           → SEL
-  //   .btn-slot::slotted(SEL)      → SEL
-  //   ::slotted(SEL)               → SEL
   result = rewriteSlotted(result);
 
-  // --- :host(<compound>) with multiple parts, e.g. :host(:not([href]):not([interactive])) ---
-  // Must come first: the single-part rules below can't match multi-part compounds,
-  // which would otherwise fall through to the bare :host rule and emit invalid CSS
-  // like `.tag(:not([href]))` that browsers drop entirely.
-  result = result.replace(
-    /:host\(((?::not\(\[[^\]]+\]\)|\[[^\]]+\]|::?[a-z][\w-]*(?:\([^()]*\))?){2,})\)/g,
-    (_m, inner) => {
-      // One pass, so an attribute is prefixed once. Three chained replaces
-      // prefixed `:not([size="lg"])` and then matched the `[data-size="lg"]`
-      // they had just written: `.tag:not([data-data-size="lg"])`, which holds
-      // for every element, large ones included.
-      const transformed = inner.replace(
-        /(:not\()?\[([\w-]+)(?:=["']([^"']+)["'])?\]/g,
-        (m, not = '', name, value) => {
-          if (value !== undefined) return `${not}[data-${name}="${value}"]`;
-          return not ? `${not}[data-${name}]` : m;
-        }
-      );
-      return `.${tag}${transformed}`;
-    }
-  );
+  // --- ::part(name) → [part~="name"] (inert in light DOM otherwise) ---
+  result = rewriteParts(result);
 
-  // --- :host(:not(...)) variants (must come before general :host(...) rules) ---
+  // --- :host, :host(...), :host-context(...) in a single linear scan ---
+  // Balanced-paren scanning avoids exponential ReDoS from overlapping compound
+  // alternatives, handles `.class` alongside pseudo-classes/attributes, keeps
+  // boolean `:host([x])` and `:host(:not([x]))` consistent, and translates
+  // `:host-context(...)` cleanly instead of corrupting it via `:host\b`.
+  result = rewriteHost(result, tag);
 
-  // :host(:not([prop="value"])) → .tag:not([data-prop="value"])
-  result = result.replace(
-    /:host\(:not\(\[([\w-]+)=["']([^"']+)["']\]\)\)/g,
-    `.${tag}:not([data-$1="$2"])`
-  );
+  // --- Scope inner selectors (and optionally rewrite child custom-element tags) ---
+  result = scopeSelectors(result, tag, opts.prefix);
 
-  // :host(:not([prop])) → .tag:not([data-prop])
-  result = result.replace(
-    /:host\(:not\(\[([\w-]+)\]\)\)/g,
-    `.${tag}:not([data-$1])`
-  );
-
-  // --- :host([attr]...) with combined pseudo-class/pseudo-element ---
-
-  // :host([attr="value"]::pseudo-element) → .tag[data-attr="value"]::pseudo-element
-  result = result.replace(
-    /:host\(\[([\w-]+)=["']([^"']+)["']\](::?[a-z][\w-]*)\)/g,
-    `.${tag}[data-$1="$2"]$3`
-  );
-
-  // :host([attr]::pseudo-element) → .tag[attr]::pseudo-element
-  result = result.replace(
-    /:host\(\[([\w-]+)\](::?[a-z][\w-]*)\)/g,
-    `.${tag}[$1]$2`
-  );
-
-  // --- :host([attr]) basic variants ---
-
-  // :host([prop="value"]) → .tag[data-prop="value"]
-  result = result.replace(
-    /:host\(\[([\w-]+)=["']([^"']+)["']\]\)/g,
-    `.${tag}[data-$1="$2"]`
-  );
-
-  // :host([attr]) (boolean) → .tag[attr]
-  result = result.replace(
-    /:host\(\[([\w-]+)\]\)/g,
-    `.${tag}[$1]`
-  );
-
-  // --- :host(pseudo) ---
-
-  // :host(::pseudo-element) → .tag::pseudo-element
-  // :host(:pseudo-class) → .tag:pseudo-class
-  result = result.replace(
-    /:host\((::?[a-z][\w-]*)\)/g,
-    `.${tag}$1`
-  );
-
-  // --- :host(.class) ---
-
-  // :host(.state) → .tag.state (compound, no descendant space). Without this a
-  // host class selector falls through to the bare rule and emits `.tag(.state)`.
-  result = result.replace(
-    /:host\((\.[\w.-]+)\)/g,
-    `.${tag}$1`
-  );
-
-  // --- bare :host ---
-
-  // :host { → .tag {
-  result = result.replace(/:host\b/g, `.${tag}`);
-
-  // --- Scope inner selectors ---
-  // Every style rule's selector list is prefixed with `.tag ` unless it already
-  // starts with `.tag`. This walks the CSS brace-by-brace so it can:
-  //   - scope *every* selector in a comma list (`.a, .b` → `.tag .a, .tag .b`),
-  //   - scope bare element/id/attribute selectors (`svg`, `#x`, `a:hover`), not
-  //     just `.class` selectors,
-  //   - handle multiple rules on one line, and
-  //   - skip @keyframes step selectors (`0%`, `from`) and at-rule preludes.
-  result = scopeSelectors(result, tag);
+  // --- Namespace @keyframes per component when requested (standalone CSS) ---
+  if (opts.namespaceKeyframes) {
+    result = namespaceKeyframes(result, tag);
+  }
 
   return result;
 }
@@ -143,29 +56,209 @@ function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/** Advance past a CSS string literal starting at `i` (index of opening quote). */
+function skipCssString(css, i) {
+  const q = css[i];
+  let j = i + 1;
+  while (j < css.length && css[j] !== q) {
+    if (css[j] === '\\') j++;
+    j++;
+  }
+  return j < css.length ? j + 1 : css.length;
+}
+
+/**
+ * Transform attributes inside a `:host(...)` compound:
+ *   - valued `[prop="value"]` / `[prop='value']` → `[data-prop="value"]`
+ *     (never double-prefixing `data-*`)
+ *   - bare boolean `[prop]` (including inside `:not([prop])`) stays `[prop]`
+ *     so positive and negated rules target the exact same attribute.
+ */
+function transformHostCompound(inner) {
+  let out = '';
+  let i = 0;
+  while (i < inner.length) {
+    const ch = inner[i];
+    if (ch === '"' || ch === "'") {
+      const end = skipCssString(inner, i);
+      out += inner.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === '[') {
+      const close = inner.indexOf(']', i + 1);
+      if (close === -1) {
+        out += inner.slice(i);
+        break;
+      }
+      const attrBody = inner.slice(i + 1, close);
+      const valued = /^\s*([\w-]+)\s*=\s*["']([^"']+)["']\s*$/.exec(attrBody);
+      if (valued) {
+        const name = valued[1].startsWith('data-') ? valued[1] : `data-${valued[1]}`;
+        out += `[${name}="${valued[2]}"]`;
+      } else {
+        out += inner.slice(i, close + 1);
+      }
+      i = close + 1;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Rewrite `:host`, `:host(...)`, and `:host-context(...)` in a single linear
+ * pass while skipping CSS comments and quoted strings.
+ */
+function rewriteHost(css, tag) {
+  let out = '';
+  let i = 0;
+  let at = 0;
+
+  while (at < css.length) {
+    const ch = css[at];
+    if (ch === '/' && css[at + 1] === '*') {
+      const end = css.indexOf('*/', at + 2);
+      at = end === -1 ? css.length : end + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      at = skipCssString(css, at);
+      continue;
+    }
+    if (ch !== ':') {
+      at++;
+      continue;
+    }
+
+    if (css.startsWith(':host-context(', at)) {
+      const parenEnd = findMatchingParen(css, at + ':host-context('.length);
+      if (parenEnd === -1) {
+        at += ':host-context('.length;
+        continue;
+      }
+      const ctx = css.slice(at + ':host-context('.length, parenEnd).trim();
+      out += css.slice(i, at) + `${ctx} .${tag}`;
+      i = parenEnd + 1;
+      at = i;
+      continue;
+    }
+
+    if (css.startsWith(':host(', at)) {
+      const parenEnd = findMatchingParen(css, at + ':host('.length);
+      if (parenEnd === -1) {
+        at += ':host('.length;
+        continue;
+      }
+      const inner = css.slice(at + ':host('.length, parenEnd).trim();
+      let replacement;
+      if (inner === '*') {
+        replacement = `.${tag}`;
+      } else {
+        // If `:host(div.foo)` begins with a type selector, place the tag before
+        // `.${tag}` (`div.arc-card.foo`) instead of invalid `.arc-carddiv.foo`.
+        const typeMatch = /^([a-zA-Z][\w-]*)([\s\S]*)$/.exec(inner);
+        replacement = typeMatch
+          ? `${typeMatch[1]}.${tag}${transformHostCompound(typeMatch[2])}`
+          : `.${tag}${transformHostCompound(inner)}`;
+      }
+      out += css.slice(i, at) + replacement;
+      i = parenEnd + 1;
+      at = i;
+      continue;
+    }
+
+    if (css.startsWith(':host', at)) {
+      const next = css[at + 5];
+      // Do not match `:host-something` or `:hosted`.
+      if (!next || !/[\w-]/.test(next)) {
+        out += css.slice(i, at) + `.${tag}`;
+        i = at + 5;
+        at = i;
+        continue;
+      }
+    }
+
+    at++;
+  }
+
+  return out + css.slice(i);
+}
+
+/** Find the index of the `)` closing an opening `(` just before `start`, or -1. */
+function findMatchingParen(css, start) {
+  let depth = 1;
+  let j = start;
+  while (j < css.length && depth > 0) {
+    const ch = css[j];
+    if (ch === '"' || ch === "'") {
+      j = skipCssString(css, j);
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return j;
+    }
+    j++;
+  }
+  return -1;
+}
+
+/**
+ * Rewrite `::part(name)` pseudo-elements to `[part~="name"]` (leaving comments
+ * and quoted strings untouched).
+ */
+function rewriteParts(css) {
+  const TOKEN = '::part(';
+  let out = '';
+  let i = 0;
+  let at = 0;
+  while (at < css.length) {
+    const ch = css[at];
+    if (ch === '/' && css[at + 1] === '*') {
+      const end = css.indexOf('*/', at + 2);
+      at = end === -1 ? css.length : end + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      at = skipCssString(css, at);
+      continue;
+    }
+    if (!css.startsWith(TOKEN, at)) {
+      at++;
+      continue;
+    }
+    const parenEnd = findMatchingParen(css, at + TOKEN.length);
+    if (parenEnd === -1) break;
+    const partNames = css.slice(at + TOKEN.length, parenEnd).trim().split(/\s+/).filter(Boolean);
+    const attrSel = partNames.map((p) => `[part~="${p}"]`).join('');
+    // When `::part(...)` attaches to a host/child selector (`arc-x::part(base)`),
+    // add a descendant space so the light-DOM `[part~="base"]` matches inside it.
+    const prev = at > 0 ? css[at - 1] : '';
+    const sep = prev && !/[\s>+~,(]/.test(prev) ? ' ' : '';
+    out += css.slice(i, at) + sep + attrSel;
+    i = parenEnd + 1;
+    at = i;
+  }
+  return out + css.slice(i);
+}
+
 /**
  * Trailing compound selector that `::slotted()` hangs off — the slot's own
  * selector. Anchored at the end of the preceding text so it consumes whole
- * tokens: `.btn-slot` is eaten as one class, never sliced into `.btn-` + `slot`.
+ * tokens: `.btn-slot` is eaten as one class, never sliced into `.btn-` + `slot`,
+ * and functional pseudos like `slot:not([name])` are consumed intact.
  */
-const SLOT_COMPOUND_RE = /(?:[.#]?[\w-]+|\[[^\]]*\])*$/;
+const SLOT_COMPOUND_RE = /(?:[.#]?[\w-]+|\[[^\]]*\]|:[a-zA-Z-]+(?:\([^()]*\))?)*$/;
 
 /** `[name="x"]` / `[name=x]` inside a slot compound. */
 const SLOT_NAME_RE = /\[name=(['"]?)([^'"\]]+)\1\]/;
 
 /**
  * Rewrite every `::slotted(...)` to its flattened light-DOM form.
- *
- * `::slotted()` is only valid attached to a `<slot>`, so whatever compound
- * precedes it *is* the slot's selector by construction — `slot`, `slot[name=x]`
- * or a class the component put on its slot (`.btn-slot`). The slot element
- * itself has no light-DOM counterpart, so that compound is dropped and only the
- * projected-node selector survives; a named slot re-attaches as `[slot="x"]`.
- *
- * Scans rather than pattern-matches the argument so one level of nesting
- * (`::slotted(:not(:first-child))`) doesn't terminate at the inner `)`, and
- * steps over `/* … *\/` spans so prose that merely *mentions* a selector is
- * copied through instead of being rewritten into nonsense.
  */
 function rewriteSlotted(css) {
   const TOKEN = '::slotted(';
@@ -179,23 +272,19 @@ function rewriteSlotted(css) {
       at = end === -1 ? css.length : end + 2;
       continue;
     }
+    if (css[at] === '"' || css[at] === "'") {
+      at = skipCssString(css, at);
+      continue;
+    }
     if (!css.startsWith(TOKEN, at)) {
       at++;
       continue;
     }
 
-    // Find the matching `)` for the argument list.
-    let depth = 1;
-    let j = at + TOKEN.length;
-    for (; j < css.length && depth > 0; j++) {
-      if (css[j] === '(') depth++;
-      else if (css[j] === ')') depth--;
-    }
-    // Unbalanced — bail out and pass the remainder through untouched rather
-    // than emitting a mangled selector.
-    if (depth !== 0) break;
+    const parenEnd = findMatchingParen(css, at + TOKEN.length);
+    if (parenEnd === -1) break;
 
-    const sel = css.slice(at + TOKEN.length, j - 1).trim();
+    const sel = css.slice(at + TOKEN.length, parenEnd).trim();
     const before = css.slice(i, at);
     const compound = before.match(SLOT_COMPOUND_RE)[0];
 
@@ -209,46 +298,107 @@ function rewriteSlotted(css) {
     }
 
     out += before.slice(0, before.length - compound.length) + replacement;
-    i = j;
-    at = j;
+    i = parenEnd + 1;
+    at = i;
   }
 
   return out + css.slice(i);
 }
 
 /**
- * Prefix every style-rule selector in `css` with `.tag `, leaving selectors that
- * are already scoped, at-rule preludes, and @keyframes steps untouched.
+ * Rewrite bare custom-element tag selectors matching `${prefix}-*` inside a
+ * selector string into class selectors `.${prefix}-*` (never rewriting inside
+ * `[...]`, strings, or already-prefixed `.` / `#` / `:` tokens).
  */
-function scopeSelectors(css, tag) {
-  // Matches a selector already anchored on the component class, as a whole token
-  // (so `.arc-button-icon` is treated as a distinct, still-scopable class).
-  const scopedRe = new RegExp('^\\.' + escapeRegExp(tag) + '(?![\\w-])');
+function rewriteChildCustomTags(sel, prefix) {
+  if (!prefix) return sel;
+  const tagRe = new RegExp(`(?<![.#:\\w-])(${escapeRegExp(prefix)}-[a-z0-9-]+)(?![\\w-])`, 'g');
+  let out = '';
+  let bracket = 0;
+  let quote = null;
+  let segmentStart = 0;
+
+  const flush = (end) => {
+    if (end > segmentStart) {
+      out += sel.slice(segmentStart, end).replace(tagRe, '.$1');
+    }
+  };
+
+  for (let i = 0; i < sel.length; i++) {
+    const ch = sel[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) {
+        quote = null;
+        out += sel.slice(segmentStart, i + 1);
+        segmentStart = i + 1;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (bracket === 0) flush(i);
+      else out += sel.slice(segmentStart, i);
+      quote = ch;
+      segmentStart = i;
+      continue;
+    }
+    if (ch === '[') {
+      if (bracket === 0) {
+        flush(i);
+        segmentStart = i;
+      }
+      bracket++;
+    } else if (ch === ']' && bracket > 0) {
+      bracket--;
+      if (bracket === 0) {
+        out += sel.slice(segmentStart, i + 1);
+        segmentStart = i + 1;
+      }
+    }
+  }
+  if (bracket === 0 && !quote) flush(sel.length);
+  else out += sel.slice(segmentStart);
+  return out;
+}
+
+/**
+ * Prefix every style-rule selector in `css` with `.tag `, leaving selectors that
+ * are already scoped, nested CSS rules, at-rule preludes, and @keyframes steps
+ * untouched. Skips comments and CSS strings so braces inside `content: "{"` or
+ * SVG data URIs cannot corrupt rule boundaries.
+ */
+function scopeSelectors(css, tag, prefix) {
+  // Matches a selector already anchored on the component class, either at the
+  // start (`.arc-button`) or after `:host-context(...)` (`[data-theme] .arc-button`).
+  const scopedRe = new RegExp('(?:^|[\\s>+~])\\.' + escapeRegExp(tag) + '(?![\\w-])');
 
   let out = '';
   let buf = '';
-  // Stack of enclosing at-rule names (null = a plain style-rule block). Used to
-  // detect when a `{` opens keyframe steps rather than selectors.
+  // Stack of enclosing at-rule names (null = a plain style-rule block).
   const context = [];
 
   for (let i = 0; i < css.length; i++) {
     const ch = css[i];
     if (ch === '/' && css[i + 1] === '*') {
-      // Copy comments through verbatim without letting any braces inside them be
-      // counted as rule boundaries.
       const end = css.indexOf('*/', i + 2);
       const stop = end === -1 ? css.length : end + 2;
       buf += css.slice(i, stop);
       i = stop - 1;
       continue;
     }
-    if (ch === '{') {
+    if (ch === '"' || ch === "'") {
+      const stop = skipCssString(css, i);
+      buf += css.slice(i, stop);
+      i = stop - 1;
+      continue;
+    }
+    if (ch === ';' && !context.includes(null)) {
+      // Flush statement at-rules (`@layer base, comp;`, `@import ...;`) so
+      // they never merge into the prelude of the style rule that follows.
+      out += buf + ';';
+      buf = '';
+    } else if (ch === '{') {
       const prelude = buf;
-      // Look past leading whitespace *and* comments before classifying: a
-      // comment sitting above an at-rule is part of this prelude, and testing
-      // the raw trim would see `/*` instead of `@` and scope the at-rule's
-      // prelude as if it were a selector — `.tag @media (…) { … }`, which the
-      // browser drops whole.
       const trimmed = stripLead(prelude).trim();
       if (trimmed.startsWith('@')) {
         const name = trimmed.slice(1).split(/[\s(]/)[0].toLowerCase();
@@ -256,8 +406,13 @@ function scopeSelectors(css, tag) {
         out += prelude + '{';
       } else {
         const parent = context[context.length - 1];
-        const inKeyframes = parent === 'keyframes' || parent === '-webkit-keyframes';
-        out += (inKeyframes ? prelude : scopeSelectorList(prelude, tag, scopedRe)) + '{';
+        // Skip scoping inside @keyframes OR anywhere inside an already-scoped
+        // style rule (CSS Nesting, including `.card { @media (...) { .x {} } }`).
+        const skipScope =
+          parent === 'keyframes' ||
+          parent === '-webkit-keyframes' ||
+          context.includes(null);
+        out += (skipScope ? prelude : scopeSelectorList(prelude, tag, scopedRe, prefix)) + '{';
         context.push(null);
       }
       buf = '';
@@ -273,25 +428,52 @@ function scopeSelectors(css, tag) {
 }
 
 /** Scope each comma-separated selector in a rule's prelude. */
-function scopeSelectorList(prelude, tag, scopedRe) {
+function scopeSelectorList(prelude, tag, scopedRe, prefix) {
   return splitTopLevel(prelude, ',')
     .map((part) => {
-      // Separate leading whitespace AND standalone comments from the actual
-      // selector. Without this, a comment sitting between rules glues onto the
-      // next selector and gets `.tag ` prefixed — and when that selector is
-      // itself already `.tag`-anchored (every :host([attr]) variant), the result
-      // is `.tag .tag[data-…]`, which requires a nested component and matches
-      // nothing (dead CSS).
       const lead = part.match(LEAD_RE)[0];
       let sel = part.slice(lead.length);
       const trail = sel.match(/\s*$/)[0];
       sel = sel.slice(0, sel.length - trail.length);
-      // `@…` is never a selector — an at-rule reaching here means the caller
-      // misclassified the prelude; pass it through rather than emit invalid CSS.
-      if (!sel || sel.startsWith('@') || scopedRe.test(sel)) return part;
-      return `${lead}.${tag} ${sel}${trail}`;
+      if (!sel || sel.startsWith('@')) return part;
+      const rewritten = rewriteChildCustomTags(sel, prefix);
+      if (scopedRe.test(rewritten)) return `${lead}${rewritten}${trail}`;
+      return `${lead}.${tag} ${rewritten}${trail}`;
     })
     .join(',');
+}
+
+/**
+ * Namespace `@keyframes` names declared in this stylesheet by `${tag}-` and
+ * rewrite matching `animation` / `animation-name` references so bundled CSS
+ * cannot suffer cross-component `@keyframes spin` collisions.
+ */
+function namespaceKeyframes(css, tag) {
+  const names = new Set();
+  const kfRe = /@(?:-webkit-)?keyframes\s+([A-Za-z_-][\w-]*)/g;
+  let m;
+  while ((m = kfRe.exec(css)) !== null) {
+    if (!m[1].startsWith(`${tag}-`)) names.add(m[1]);
+  }
+  if (names.size === 0) return css;
+
+  let out = css.replace(
+    /(@(?:-webkit-)?keyframes\s+)([A-Za-z_-][\w-]*)/g,
+    (whole, pre, name) => (names.has(name) ? `${pre}${tag}-${name}` : whole)
+  );
+
+  out = out.replace(
+    /((?:animation|animation-name)\s*:)([^;{}]*)/g,
+    (_whole, prop, val) => {
+      let nextVal = val;
+      for (const name of names) {
+        const tokenRe = new RegExp(`(?<![\\w-])${escapeRegExp(name)}(?![\\w-])`, 'g');
+        nextVal = nextVal.replace(tokenRe, `${tag}-${name}`);
+      }
+      return prop + nextVal;
+    }
+  );
+  return out;
 }
 
 /** Split on a delimiter, ignoring delimiters inside (), [], quotes, or comments. */
@@ -304,12 +486,13 @@ function splitTopLevel(str, delim) {
     const ch = str[i];
     if (quote) {
       cur += ch;
+      if (ch === '\\' && i + 1 < str.length) {
+        cur += str[++i];
+        continue;
+      }
       if (ch === quote) quote = null;
       continue;
     }
-    // Skip comments wholesale — prose commas/parens inside a `/* … */` block
-    // must not affect depth or trigger a split (a comment can even fall between
-    // two comma-separated selectors).
     if (ch === '/' && str[i + 1] === '*') {
       const end = str.indexOf('*/', i + 2);
       const stop = end === -1 ? str.length : end + 2;

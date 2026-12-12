@@ -103,7 +103,7 @@ function parseCompound(sel, i, { inNot = false } = {}) {
  *
  * @returns {{ kind: 'dynamic' } | { kind: 'static'|'variant', compounds: object[], combinators: string[] }}
  */
-export function parseSelector(selector) {
+export function parseSelector(selector, hostClass = null) {
   const sel = selector.trim();
   const compounds = [];
   const combinators = [];
@@ -126,8 +126,15 @@ export function parseSelector(selector) {
     }
   }
   if (compounds.length === 0 || combinators.length !== compounds.length - 1) return { kind: 'dynamic' };
-  const variant = compounds.some((c) => c.attrs.length > 0);
-  return { kind: variant ? 'variant' : 'static', compounds, combinators };
+  // Only attributes on the host compound (`.tag[data-variant="…"]`,
+  // `.tag[disabled]`) denote component prop variants. Attributes on inner
+  // elements (`input[type="text"]`, `[role="alert"]`, `a[href]`) are matched
+  // against the rendered example's actual attributes by `matchesCompound`.
+  const host = compounds[0];
+  const isHostVariant = hostClass
+    ? host.classes.includes(hostClass) && host.attrs.length > 0
+    : host.attrs.length > 0;
+  return { kind: isHostVariant ? 'variant' : 'static', compounds, combinators };
 }
 
 function matchesCompound(compound, el) {

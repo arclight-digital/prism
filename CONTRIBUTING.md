@@ -53,7 +53,7 @@ It needs six framework toolchains, which is why it is not part of `npm test` —
 
 ```bash
 npm install --no-save typescript@5 vue vue-tsc svelte svelte-check \
-  solid-js preact react @types/react @lit/react @angular/core @angular/forms
+  solid-js @solidjs/web preact react @types/react @lit/react @angular/core @angular/forms
 npm run test:types
 ```
 

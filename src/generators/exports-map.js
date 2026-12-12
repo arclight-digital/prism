@@ -14,7 +14,7 @@
  */
 
 import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, relative } from 'node:path';
 
 /**
  * What each package's build emits, and therefore what its subpaths point at.
@@ -32,9 +32,9 @@ import { join, dirname } from 'node:path';
  */
 const MODES = {
   dist: (rel, base) => ({ types: `./dist/${base}.d.ts`, default: `./dist/${base}.js` }),
-  'dist-solid': (rel, base) => ({
+  'dist-solid': (rel, base, srcPrefix) => ({
     types: `./dist/${base}.d.ts`,
-    solid: `./src/${rel}`,
+    solid: `${srcPrefix}${rel}`,
     default: `./dist/${base}.js`,
   }),
   'dist-svelte': (rel, base) => (rel.endsWith('.svelte')
@@ -47,7 +47,7 @@ const MODES = {
   'dist-vue': (rel, base) => (rel.endsWith('.vue')
     ? { types: `./dist/${base}.vue.d.ts`, default: `./dist/${base}.vue.js` }
     : { types: `./dist/${base}.d.ts`, default: `./dist/${base}.js` }),
-  src: (rel) => ({ types: `./src/${rel}`, default: `./src/${rel}` }),
+  src: (rel, _base, srcPrefix) => ({ types: `${srcPrefix}${rel}`, default: `${srcPrefix}${rel}` }),
 };
 
 /** The default build mode and file extension per framework. */
@@ -67,8 +67,37 @@ export const EXPORT_MODES = Object.keys(MODES);
 const SOURCE_EXT = /\.(tsx|ts|svelte|vue)$/;
 
 /** One subpath's target, in whichever shape the package's build produces. */
-function entry(mode, rel) {
-  return MODES[mode](rel, rel.replace(SOURCE_EXT, ''));
+function entry(mode, rel, srcPrefix) {
+  return MODES[mode](rel, rel.replace(SOURCE_EXT, ''), srcPrefix);
+}
+
+/**
+ * Decide whether an existing subpath in `package.json#exports` looks like one
+ * prism manages (root `.` or a configured tier `./tier` pointing at Prism's
+ * barrel target, or a PascalCase component subpath `./Button` whose target sits
+ * under a configured tier directory). User-owned entries — `./package.json`,
+ * `./styles.css`, custom `./ThemeProvider`, or a custom `.` when `barrels: false`
+ * — are preserved verbatim across regenerations.
+ */
+function isPrismManagedSubpath(subpath, target, tiers, srcPrefix, hasBarrels) {
+  const def = target && typeof target === 'object' ? target.default : null;
+  if (subpath === '.') {
+    if (hasBarrels) return true;
+    return typeof def === 'string' && (def === './dist/index.js' || def === `${srcPrefix}index.ts`);
+  }
+  for (const tier of tiers) {
+    if (subpath === `./${tier}`) {
+      if (hasBarrels) return true;
+      return typeof def === 'string' && (def === `./dist/${tier}/index.js` || def === `${srcPrefix}${tier}/index.ts`);
+    }
+  }
+  if (/^\.\/[A-Z][A-Za-z0-9]*$/.test(subpath) && typeof def === 'string') {
+    const inTier = tiers.some(
+      (t) => def.startsWith(`./dist/${t}/`) || def.startsWith(`${srcPrefix}${t}/`)
+    );
+    if (inTier && /\.(js|ts|tsx|svelte|vue)$/.test(def)) return true;
+  }
+  return false;
 }
 
 /**
@@ -79,7 +108,7 @@ function entry(mode, rel) {
  * @param {object} config - the normalized config, for `tiers`
  * @param {string} root - project root
  * @returns {{ path: string, written: boolean, subpaths: number, missing: string[],
- *   collisions: string[] }}
+ *   collisions: string[], sideEffectsFalse: boolean }}
  */
 export function generateExportsMap(framework, section, config, root) {
   const spec = FRAMEWORKS[framework];
@@ -88,7 +117,19 @@ export function generateExportsMap(framework, section, config, root) {
   const pkgDir = dirname(pkgJsonPath);
   const srcDir = join(root, section.outDir);
 
-  const exports = { '.': entry(mode, 'index.ts') };
+  const relSrc = relative(pkgDir, srcDir).replace(/\\/g, '/').replace(/^\.\//, '');
+  if (relSrc === '..' || relSrc.startsWith('../')) {
+    throw new Error(
+      `prism: ${framework}.outDir (${section.outDir}) must sit inside the package directory of ${section.packageJson}`
+    );
+  }
+  const srcPrefix = relSrc ? `./${relSrc}/` : './';
+  const hasBarrels = section.barrels !== false;
+
+  const exports = {};
+  if (hasBarrels || existsSync(join(srcDir, 'index.ts'))) {
+    exports['.'] = entry(mode, 'index.ts', srcPrefix);
+  }
 
   // Subpaths are named after the component, not its tier, so two components
   // sharing a name in different tiers want the same one — reported rather than
@@ -98,7 +139,9 @@ export function generateExportsMap(framework, section, config, root) {
   for (const tier of config.tiers) {
     const tierDir = join(srcDir, tier);
     if (!existsSync(tierDir)) continue;
-    exports[`./${tier}`] = entry(mode, `${tier}/index.ts`);
+    if (hasBarrels || existsSync(join(tierDir, 'index.ts'))) {
+      exports[`./${tier}`] = entry(mode, `${tier}/index.ts`, srcPrefix);
+    }
     // Sorted, so a package.json diff shows what changed rather than what the
     // filesystem happened to hand back in what order.
     for (const file of readdirSync(tierDir).sort()) {
@@ -109,7 +152,7 @@ export function generateExportsMap(framework, section, config, root) {
         collisions.push(`${subpath} (${tier}/${file})`);
         continue;
       }
-      exports[subpath] = entry(mode, `${tier}/${file}`);
+      exports[subpath] = entry(mode, `${tier}/${file}`, srcPrefix);
     }
   }
 
@@ -119,14 +162,26 @@ export function generateExportsMap(framework, section, config, root) {
   const missing = [];
   for (const [subpath, target] of Object.entries(exports)) {
     for (const t of Object.values(target)) {
-      if (!t.startsWith('./src/')) continue;
+      if (typeof t !== 'string' || t.startsWith('./dist/') || !t.startsWith(srcPrefix)) continue;
       if (!existsSync(join(pkgDir, t))) missing.push(`${subpath} → ${t}`);
     }
   }
 
   const pkgJson = JSON.parse(readFileSync(pkgJsonPath, 'utf-8'));
+
+  // Preserve custom user-authored entries (e.g. `./package.json`, `./styles.css`,
+  // `./ThemeProvider`) while still letting prism drop removed components cleanly.
+  if (pkgJson.exports && typeof pkgJson.exports === 'object' && !Array.isArray(pkgJson.exports)) {
+    for (const [subpath, target] of Object.entries(pkgJson.exports)) {
+      if (subpath in exports) continue;
+      if (isPrismManagedSubpath(subpath, target, config.tiers, srcPrefix, hasBarrels)) continue;
+      exports[subpath] = target;
+    }
+  }
+
   pkgJson.exports = exports;
-  if (mode !== 'src') {
+  if (mode !== 'src' && '.' in exports && !pkgJson.main && !pkgJson.module && !pkgJson.types
+      || (mode !== 'src' && '.' in exports && isPrismManagedSubpath('.', exports['.'], config.tiers, srcPrefix, hasBarrels))) {
     pkgJson.main = 'dist/index.js';
     pkgJson.module = 'dist/index.js';
     pkgJson.types = 'dist/index.d.ts';
@@ -141,5 +196,6 @@ export function generateExportsMap(framework, section, config, root) {
     subpaths: Object.keys(exports).length,
     missing,
     collisions,
+    sideEffectsFalse: pkgJson.sideEffects === false,
   };
 }

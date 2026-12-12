@@ -209,3 +209,11 @@ describe('readHostProperties', () => {
     expect([...map]).toEqual([['--_status-rgb', 'var(--accent-rgb)']]);
   });
 });
+
+describe('resolveTokens — comments containing unclosed var(', () => {
+  it('does not abort token resolution for the rest of the stylesheet when a comment mentions var(', () => {
+    const map = new Map([['--brand', '#3b82f6']]);
+    const css = '/* note: avoid var( without fallback */ .btn { color: var(--brand); }';
+    expect(resolveTokens(css, map)).toBe('/* note: avoid var( without fallback */ .btn { color: #3b82f6; }');
+  });
+});

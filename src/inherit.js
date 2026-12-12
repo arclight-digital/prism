@@ -44,14 +44,37 @@ export function inheritFrom(meta, ancestor) {
     inherited.push(`events (${addedEvents.join(', ')})`);
   }
 
-  // Payloads merge even when no event *name* was new: a subclass can know the
-  // names from its own `@fires` tags while only the ancestor's dispatch sites
-  // have the detail keys — and the keys are what two-way bindings derive from.
-  const ownDetails = Object.keys(meta.eventDetails ?? {}).length;
-  meta.eventDetails = { ...ancestor.eventDetails, ...meta.eventDetails };
-  meta.eventWrites = { ...ancestor.eventWrites, ...meta.eventWrites };
-  if (Object.keys(meta.eventDetails).length > ownDetails && addedEvents.length === 0) {
+  // Payloads merge per-event (unioning detail keys and merging write maps) so
+  // an event dispatched by both parent and subclass keeps both sets of keys.
+  const ownDetailsCount = Object.keys(meta.eventDetails ?? {}).length;
+  const mergedDetails = {};
+  for (const [ev, keys] of Object.entries(ancestor.eventDetails ?? {})) {
+    mergedDetails[ev] = [...keys];
+  }
+  for (const [ev, keys] of Object.entries(meta.eventDetails ?? {})) {
+    const existing = mergedDetails[ev] ?? [];
+    mergedDetails[ev] = [...new Set([...existing, ...keys])];
+  }
+  meta.eventDetails = mergedDetails;
+
+  const mergedWrites = {};
+  for (const [ev, writes] of Object.entries(ancestor.eventWrites ?? {})) {
+    mergedWrites[ev] = { ...writes };
+  }
+  for (const [ev, writes] of Object.entries(meta.eventWrites ?? {})) {
+    mergedWrites[ev] = { ...(mergedWrites[ev] ?? {}), ...writes };
+  }
+  meta.eventWrites = mergedWrites;
+
+  meta.eventTypes = { ...(ancestor.eventTypes ?? {}), ...(meta.eventTypes ?? {}) };
+
+  if (Object.keys(meta.eventDetails).length > ownDetailsCount && addedEvents.length === 0) {
     inherited.push('event payloads');
+  }
+
+  // Extra observed attributes (e.g. negative boolean flags) unioned with ancestor.
+  if (ancestor.extraAttributes?.length) {
+    meta.extraAttributes = [...new Set([...(meta.extraAttributes ?? []), ...ancestor.extraAttributes])];
   }
 
   // Methods, on the same terms and for the same reason: they are on the
@@ -106,10 +129,16 @@ export function inheritFrom(meta, ancestor) {
   }
   if (!meta.css && ancestor.css) {
     // Lit collects styles up the prototype chain too, so an empty subclass is
-    // genuinely styled by its parent's stylesheet.
+    // genuinely styled by its parent's stylesheet. `extractHostDisplay('')`
+    // defaults to `'block'`, so always adopt the ancestor's hostDisplay when
+    // inheriting styles.
     meta.css = ancestor.css;
-    meta.hostDisplay = meta.hostDisplay || ancestor.hostDisplay;
+    if (ancestor.hostDisplay) meta.hostDisplay = ancestor.hostDisplay;
     inherited.push('styles');
+  }
+  if (!meta.runtimeStyles && ancestor.runtimeStyles) {
+    meta.runtimeStyles = ancestor.runtimeStyles;
+    if (!meta.css && ancestor.hostDisplay) meta.hostDisplay = ancestor.hostDisplay;
   }
   if ((meta.slots?.length ?? 0) === 0 && (ancestor.slots?.length ?? 0) > 0) {
     meta.slots = [...ancestor.slots];

@@ -111,6 +111,8 @@ export const STRICT_CODES = [
   'wrapper-missing-slot',
   'exports-target-missing',
   'exports-subpath-collision',
+  'package-side-effects-false',
+  'angular-barrel-excluded-unreachable',
   // Strict, unlike the identical skip on a wrapper: a hand-written wrapper is a
   // standing arrangement, a foreign file at a configured jsxTypes path is
   // near-certainly an unfinished migration — see cli.js where it is raised.
@@ -123,6 +125,7 @@ export const STRICT_CODES = [
   'invalid-tag',
   'invalid-event',
   'invalid-detail-key',
+  'invalid-slot',
 ];
 
 /**
@@ -176,6 +179,7 @@ const CARRIES_NO_TAG = new Set([
   'generator-downgrade',
   'exports-target-missing',
   'exports-subpath-collision',
+  'package-side-effects-false',
   'jsx-types-not-written',
   'runtime-unavailable',
 ]);

@@ -491,10 +491,14 @@ describe('defaults read off a constructed instance', () => {
       const out = readFileSync(
         generateSvelte(meta, { outDir: 'out', wcPackage: '@arc/ui', prefix: 'arc' }, dir).path, 'utf-8'
       );
-      expect(out).toMatch(/density = 'comfortable'/);
-      expect(out).toMatch(/striped = true/);
-      expect(out).toMatch(/columns = \[\]/);
-      expect(out).not.toMatch(/month = /);
+      const propsLine = out.split('\n').find((l) => l.includes('= $props();')) ?? '';
+      expect(propsLine).toMatch(/density = 'comfortable'/);
+      expect(propsLine).toMatch(/striped = true/);
+      expect(propsLine).toMatch(/columns = \[\]/);
+      expect(propsLine).not.toMatch(/month = /);
+      // Unstable/defaultless props are routed through a guarded $effect so
+      // omitting them never clobbers the element's own computed default.
+      expect(out).toContain('if (month !== undefined) el.month = month;');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -537,6 +541,50 @@ describe('styles from the class', () => {
       // Without the class, the imported module is out of reach, as before.
       generateHTML({ ...parse(STATUS_BADGE), interactivity: 'static' }, config, dir);
       expect(readFileSync(join(dir, 'html', 'status-badge.inline.html'), 'utf-8')).toContain('rgba(var(--_status-rgb), 0.1)');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('observedAttributes extras and writable prototype accessors', () => {
+  it('captures extra observedAttributes outside elementProperties and public writable accessors only', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'prism-rt-extra-'));
+    try {
+      const modPath = join(dir, 'panel.js');
+      writeFileSync(modPath, `
+        import { LitElement, html } from 'lit';
+        export class ArcPanel extends LitElement {
+          static properties = {
+            open: { type: Boolean },
+          };
+          static get observedAttributes() {
+            return [...super.observedAttributes, 'no-border', 'no-padding'];
+          }
+          get value() { return this._v ?? ''; }
+          set value(v) { this._v = v; }
+          get validity() { return { valid: true }; }
+          render() { return html\`<slot></slot>\`; }
+        }
+        customElements.define('arc-panel', ArcPanel);
+      `);
+      const rt = await resolveRuntimeProps([modPath], {}, () => {});
+      const cls = rt.get(modPath).classes.get('ArcPanel');
+      expect(cls.extraAttributes).toEqual(['no-border', 'no-padding']);
+
+      const names = cls.props.map((p) => p.name);
+      expect(names).toContain('open');
+      expect(names).toContain('value');
+      // Read-only getter (`validity`) must NOT be exposed as a writable prop.
+      expect(names).not.toContain('validity');
+      const valueProp = cls.props.find((p) => p.name === 'value');
+      expect(valueProp.attribute).toBeNull();
+
+      const meta = parseComponent(readFileSync(modPath, 'utf-8'), modPath, 'arc', {}, [], {
+        runtime: rt.get(modPath),
+      });
+      expect(meta.extraAttributes).toEqual(['no-border', 'no-padding']);
+      expect(meta.props.map((p) => p.name)).toContain('value');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

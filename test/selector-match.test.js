@@ -69,3 +69,27 @@ describe('specificity', () => {
     expect(compareSpecificity(s('.h .a.b'), s('.h .a'))).toBeGreaterThan(0);
   });
 });
+
+describe('descendant attribute selectors vs host variants', () => {
+  it('treats host-level [attr] as variant, but inner descendant [attr] as static', () => {
+    expect(parseSelector('.arc-input[data-variant="error"] input', 'arc-input').kind).toBe('variant');
+    const inner = parseSelector('.arc-input input[type="text"]', 'arc-input');
+    expect(inner.kind).toBe('static');
+
+    const host = el('div', 'arc-input');
+    const textInput = el('input', '', { type: 'text' });
+    const numInput = el('input', '', { type: 'number' });
+    expect(matchesSelector(inner, textInput, [host])).toBe(true);
+    expect(matchesSelector(inner, numInput, [host])).toBe(false);
+  });
+
+  it('matches boolean attribute presence on descendant elements', () => {
+    const sel = parseSelector('.arc-alert [role="alert"][data-live]', 'arc-alert');
+    expect(sel.kind).toBe('static');
+    const host = el('div', 'arc-alert');
+    const live = el('div', '', { role: 'alert', 'data-live': '' });
+    const inert = el('div', '', { role: 'alert' });
+    expect(matchesSelector(sel, live, [host])).toBe(true);
+    expect(matchesSelector(sel, inert, [host])).toBe(false);
+  });
+});

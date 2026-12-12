@@ -70,6 +70,15 @@ const VALID_EVENT = /^[a-z][\w-]*$/i;
 // identifier. No `$` — that is a rune sigil in Svelte and would collide.
 const VALID_DETAIL_KEY = /^[a-z_][\w]*$/i;
 
+// A valid named slot: interpolated into Vue `<slot name="…">` and Svelte JSDoc
+// comments, so anything that can close a comment or markup tag is rejected.
+const VALID_SLOT = /^[A-Za-z0-9][\w.-]*$/;
+
+/** Escape a string for safe interpolation inside a RegExp constructor. */
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /**
  * @typedef {Object} Diagnostic
  * @property {string} code - machine-readable kind, e.g. 'doc-drift'
@@ -126,13 +135,21 @@ export function parseComponent(source, filePath, prefix = 'arc', overrides = {},
     return null;
   }
 
-  // Derive PascalName by stripping the prefix (e.g. Arc → Button)
-  const pascalPrefix = prefix.charAt(0).toUpperCase() + prefix.slice(1);
-  const pascalName = className.replace(new RegExp('^' + pascalPrefix), '');
+  // Derive PascalName by stripping the prefix (e.g. Arc → Button, my-ui → MyUi)
+  const pascalPrefix = prefix
+    .split('-')
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join('');
+  const strippedPascal = pascalPrefix
+    ? className.replace(new RegExp('^' + escapeRegExp(pascalPrefix)), '')
+    : className;
+  const pascalName = strippedPascal || className;
 
-  // Extract tier from file path (supports both / and \ separators)
+  // Extract tier from file path (supports both / and \ separators, relative
+  // paths, and hyphenated tier directories such as `form-controls`)
   const normalizedPath = filePath.replace(/\\/g, '/');
-  const tierMatch = normalizedPath.match(/\/(?:src\/)?(\w+)\/[^/]+$/);
+  const tierMatch = normalizedPath.match(/(?:^|\/)(?:src\/)?([\w-]+)\/[^/]+$/);
   const tier = tierMatch ? tierMatch[1] : 'unknown';
 
   // Resolve declared properties (config.propsFrom first, then the built-in
@@ -148,30 +165,34 @@ export function parseComponent(source, filePath, prefix = 'arc', overrides = {},
     source, filePath, opts.propsFrom, warn, tag, unparsed, runtime
   );
 
-  // Parse constructor defaults, then let the instance answer where it can
-  applyDefaults(props, source);
+  // Where each of the class's members begins and ends — what says whether an
+  // assignment is a default or a write-back, what field initializers exist,
+  // and what the public methods are.
+  const klass = scanClassMembers(source, className);
+
+  // Parse constructor defaults (and class field initializers), then let the
+  // runtime instance answer where it can.
+  applyDefaults(props, source, klass);
   applyRuntimeDefaults(props, runtime, warn, tag, className);
 
-  // Parse CSS from static styles
+  // Parse CSS from static styles; use runtime styles when available so enums
+  // and host display also see imported shared stylesheets and base classes.
   const css = extractCSS(source);
+  const effectiveCSS = runtime?.styles || css;
 
   // Read documented unions first — they are authored intent, and the CSS pass
   // below is only a fallback for props with no `@prop` union to go on.
   const undeclared = applyDocTypes(props, source, warn, tag, unparsed);
   reportUndeclaredDocProps(undeclared, props, fromHook, warn, tag, filePath, runtime);
-  detectEnumValues(props, css, tag, warn);
+  detectEnumValues(props, effectiveCSS, tag, warn);
 
   // Parse template from render(). Defaults are needed to pick the branch of a
   // conditionally-built element, so this must run after applyDefaults above.
   const propDefaults = Object.fromEntries(props.map((p) => [p.name, p.default]));
   const template = extractTemplate(source, propDefaults);
 
-  // Where each of the class's members begins and ends — what says whether an
-  // assignment is a default or a write-back, and what the public methods are.
-  const klass = scanClassMembers(source, className);
-
-  // Parse custom events from dispatchEvent calls
-  const { events, eventDetails, eventWrites } = extractEvents(source, warn, tag, props, klass);
+  // Parse custom events from dispatchEvent calls and @fires tags
+  const { events, eventDetails, eventWrites, eventTypes } = extractEvents(source, warn, tag, props, klass);
 
   // The imperative API. A component that has one needs its element reachable
   // from every wrapper, or every capability behind these is unreachable in the
@@ -206,12 +227,12 @@ export function parseComponent(source, filePath, prefix = 'arc', overrides = {},
   const classification = classify(source, events, tag, overrides);
   const interactivity = classification.level;
 
-  // Extract host display value from :host { display: ... }
-  const hostDisplay = extractHostDisplay(css);
+  // Extract host display value from :host { display: ... } (runtime styles included)
+  const hostDisplay = extractHostDisplay(effectiveCSS);
 
   // Named slots. Nothing recorded these before, so every wrapper projected a
   // single anonymous child list and named-slot content had nowhere to go.
-  const { slots, slotsInMarkup, hasDefaultSlot, noDefaultSlot } = extractSlots(template, source);
+  const { slots, slotsInMarkup, hasDefaultSlot, noDefaultSlot } = extractSlots(template, source, warn, tag);
 
   const formAssociated = resolveFormAssociated(
     source, filePath, opts.formAssociated, warn, tag, runtime
@@ -219,10 +240,11 @@ export function parseComponent(source, filePath, prefix = 'arc', overrides = {},
 
   return {
     tag, className, pascalName, tier, props, css, template, events, eventDetails,
-    eventWrites, methods,
+    eventWrites, eventTypes, methods,
     slots, slotsInMarkup, hasDefaultSlot, noDefaultSlot, interactivity, classification, hostDisplay,
     formAssociated,
     ...(runtime?.styles ? { runtimeStyles: runtime.styles } : {}),
+    ...(runtime?.extraAttributes?.length ? { extraAttributes: [...runtime.extraAttributes] } : {}),
   };
 }
 
@@ -275,15 +297,35 @@ function resolveFormAssociated(source, filePath, hook, warn, tag, runtime) {
 }
 
 /**
- * Given the index just past an opening `{`, return the substring up to the
- * matching close brace (exclusive), accounting for nesting.
+ * Given the index just past an opening `{` in JS source, return the substring
+ * up to its matching close brace (exclusive), skipping strings, template
+ * literals, and comments so braces inside them cannot truncate extraction.
  */
 function extractBalanced(source, startIdx) {
+  return source.slice(startIdx, endOfGroup(source, startIdx));
+}
+
+/**
+ * Brace-balanced extraction for a JSDoc `{...}` type block. Skips quoted string
+ * literals without treating `//` or `/*` inside prose/URLs as JS comments.
+ */
+function extractBalancedType(source, startIdx) {
   let depth = 1;
   let i = startIdx;
   while (i < source.length && depth > 0) {
-    if (source[i] === '{') depth++;
-    else if (source[i] === '}') depth--;
+    const c = source[i];
+    if (c === '"' || c === "'") {
+      const q = c;
+      i++;
+      while (i < source.length && source[i] !== q) {
+        if (source[i] === '\\') i++;
+        i++;
+      }
+      i++;
+      continue;
+    }
+    if (c === '{') depth++;
+    else if (c === '}') depth--;
     i++;
   }
   return source.slice(startIdx, i - 1);
@@ -552,6 +594,16 @@ function endOfValue(source, start) {
   let i = start;
   while (i < source.length) {
     const c = source[i];
+    if (c === '/' && source[i + 1] === '/') {
+      const nl = source.indexOf('\n', i);
+      i = nl === -1 ? source.length : nl + 1;
+      continue;
+    }
+    if (c === '/' && source[i + 1] === '*') {
+      const close = source.indexOf('*/', i + 2);
+      i = close === -1 ? source.length : close + 2;
+      continue;
+    }
     if (c === '"' || c === "'" || c === '`') { i = skipString(source, i); continue; }
     if (c === '{' || c === '[' || c === '(') depth++;
     else if (c === '}' || c === ']' || c === ')') depth--;
@@ -560,6 +612,22 @@ function endOfValue(source, start) {
   }
   return source.length;
 }
+
+/** Strip leading and trailing JS comments and whitespace from an expression slice. */
+function stripEdgeComments(str) {
+  let s = str.trim();
+  for (;;) {
+    const prev = s;
+    s = s
+      .replace(/^(?:\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/|\s)+/, '')
+      .replace(/(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/|\s)+$/, '');
+    if (s === prev) break;
+  }
+  return s;
+}
+
+/** Valid HTML attribute name safe to emit into JSX declarations. */
+const VALID_ATTR_NAME = /^[A-Za-z_:][\w:.-]*$/;
 
 /**
  * Yield each top-level `name: value` pair of an object body, with the value's
@@ -590,7 +658,10 @@ function* scanEntries(block) {
     const end = endOfValue(block, valueStart);
     // A computed key names nothing prism can emit an attribute for.
     if (!m[1].startsWith('[')) {
-      yield { name: m[1].replace(/^['"]|['"]$/g, ''), value: block.slice(valueStart, end).trim() };
+      yield {
+        name: m[1].replace(/^['"]|['"]$/g, ''),
+        value: stripEdgeComments(block.slice(valueStart, end)),
+      };
     }
     i = end + 1;
   }
@@ -601,7 +672,8 @@ function* scanEntries(block) {
  *
  * `state`, `type` and `reflect` are read by regex, and a regex over the whole
  * config answers for the wrong object: `{ type: Object, converter: { ... } }`
- * would let a nested `state: true` mark a public prop internal.
+ * would let a nested `state: true` mark a public prop internal. Comments are
+ * stripped too so `// not state: true` or apostrophes in prose cannot mislead.
  */
 function stripNested(config) {
   let out = '';
@@ -609,6 +681,16 @@ function stripNested(config) {
   let i = 0;
   while (i < config.length) {
     const c = config[i];
+    if (c === '/' && config[i + 1] === '/') {
+      const nl = config.indexOf('\n', i);
+      i = nl === -1 ? config.length : nl + 1;
+      continue;
+    }
+    if (c === '/' && config[i + 1] === '*') {
+      const close = config.indexOf('*/', i + 2);
+      i = close === -1 ? config.length : close + 2;
+      continue;
+    }
     if (c === '"' || c === "'" || c === '`') {
       const end = skipString(config, i);
       if (depth === 0) out += config.slice(i, end);
@@ -616,7 +698,7 @@ function stripNested(config) {
       continue;
     }
     if (c === '{' || c === '[' || c === '(') { depth++; i++; continue; }
-    if (c === '}' || c === ']' || c === ')') { depth--; i++; continue; }
+    if (c === '}' || c === ']' || c === ')') { depth = Math.max(0, depth - 1); i++; continue; }
     if (depth === 0) out += c;
     i++;
   }
@@ -633,6 +715,15 @@ function summarize(value) {
 function parsePropertyBlock(block, props, warn, tag, unparsed) {
   const seen = new Set(props.map((p) => p.name));
   for (const { name, value } of scanEntries(block)) {
+    if (!VALID_PROP_NAME.test(name)) {
+      warn(
+        'unparsed-prop-declaration',
+        `${tag ?? 'component'} declares property key "${summarize(name)}", which is not a valid JS identifier — skipped.`,
+        { tag, prop: name }
+      );
+      unparsed?.add(name);
+      continue;
+    }
     if (seen.has(name)) continue;
     seen.add(name);
 
@@ -720,26 +811,47 @@ function attributeName(name, config) {
   const match = config.match(/\battribute\s*:\s*(false|'[^']*'|"[^"]*")/);
   if (!match) return name.toLowerCase();
   if (match[1] === 'false') return null;
-  return match[1].slice(1, -1);
+  const attr = match[1].slice(1, -1);
+  return VALID_ATTR_NAME.test(attr) ? attr : null;
 }
 
 /**
- * Apply default values from constructor `this.prop = value` assignments.
+ * Apply default values from constructor `this.prop = value` assignments and
+ * non-static class field initializers (`prop = value`).
  */
-function applyDefaults(props, source) {
-  const ctorMatch = source.match(/constructor\s*\(\s*\)\s*\{/);
+function applyDefaults(props, source, klass = null) {
+  // 1. Class field initializers (lowest precedence; constructor overrides below)
+  if (klass) {
+    const byName = new Map(props.map((p) => [p.name, p]));
+    for (const member of klass.members) {
+      if (member.kind !== 'field' || member.isStatic) continue;
+      const prop = byName.get(member.name);
+      if (!prop || prop.default) continue;
+      const slice = source.slice(member.start, member.end);
+      const eq = slice.indexOf('=');
+      if (eq !== -1) {
+        const rhs = slice.slice(eq + 1).trim();
+        if (rhs) prop.default = rhs;
+      }
+    }
+  }
+
+  // 2. Constructor `this.prop = value` assignments
+  const ctorMatch = source.match(/constructor\s*\([^)]*\)\s*\{/);
   if (!ctorMatch) return;
 
-  // Brace-balance to the true end of the constructor so default assignments
-  // that follow a nested block (if/for/try) aren't truncated.
+  // Brace-balance (skipping strings/comments) to the true end of the constructor
+  // so default assignments following nested blocks or brace-bearing strings
+  // aren't truncated.
   const body = extractBalanced(source, ctorMatch.index + ctorMatch[0].length);
   for (const prop of props) {
-    const defaultMatch = body.match(
-      new RegExp(`this\\.${prop.name}\\s*=\\s*([^;]+)`)
-    );
-    if (defaultMatch) {
-      prop.default = defaultMatch[1].trim();
-    }
+    const re = new RegExp(`(?<![\\w$])this\\.${escapeRegExp(prop.name)}\\s*=(?!=)`, 'g');
+    const m = re.exec(body);
+    if (!m) continue;
+    const rhsStart = m.index + m[0].length;
+    const rhsEnd = endOfFieldValue(body, rhsStart, body.length);
+    const rhs = body.slice(rhsStart, rhsEnd).trim();
+    if (rhs) prop.default = rhs;
   }
 }
 
@@ -799,7 +911,7 @@ function sameLiteral(sourceSpelling, runtimeSpelling) {
 function literalValue(spelling) {
   const s = spelling.trim();
   try {
-    if (/^'.*'$/s.test(s)) {
+    if (/^'(?:\\.|[^'\\])*'$/s.test(s)) {
       const body = s.slice(1, -1).replace(/\\'/g, "'").replace(/(?<!\\)"/g, '\\"');
       return { ok: true, value: JSON.parse(`"${body}"`) };
     }
@@ -818,24 +930,109 @@ const TRIVIAL_DOC_TYPES = new Set([
 ]);
 
 // Type text is emitted verbatim into a TS type position, so it is held to a
-// conservative grammar. Braces are already balanced by extraction; `;` and
-// backticks are excluded because either could end the declaration early.
-const SAFE_DOC_TYPE = /^[\w\s<>[\]{}(),.|&'"?:=>-]+$/;
+// conservative grammar. Braces are already balanced by extraction; `;` is
+// allowed only inside `{ … }` object-type members (never at top level where it
+// could end a declaration early), and backticks are always excluded.
+const SAFE_DOC_TYPE_CHAR = /^[\w\s<>[\]{}(),.|&'"?:=>;-]$/;
+const SAFE_DOC_TYPE = /^[\w\s<>[\]{}(),.|&'"?:=>;-]+$/;
 // Generous rather than tight — a sanity bound on runaway input, not a style
 // rule. The props with real shape are exactly the long ones, and a nested menu
 // item type is legitimately ~180 characters.
 const MAX_DOC_TYPE = 500;
+
+/**
+ * Return characters in `typeText` that are unsafe to emit in a TS type
+ * position (empty array when safe). Allows `;` inside balanced `{ … }` object
+ * shapes (Prettier's default formatting), while still rejecting top-level `;`
+ * that could terminate a declaration early.
+ */
+function unsafeDocTypeChars(typeText) {
+  const offending = new Set();
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let angleDepth = 0;
+  let quote = null;
+  for (let i = 0; i < typeText.length; i++) {
+    const c = typeText[i];
+    if (quote) {
+      if (c === '\\') { i++; continue; }
+      if (c === quote) quote = null;
+      if (!SAFE_DOC_TYPE_CHAR.test(c)) offending.add(c);
+      continue;
+    }
+    if (c === "'" || c === '"') { quote = c; continue; }
+    // Consume `=>` as a single arrow token so callback types (`(x: string) => void`)
+    // never trip the bare-`=` or balanced-`<>` checks.
+    if (c === '=' && typeText[i + 1] === '>') { i++; continue; }
+    if (c === '=') { offending.add('='); continue; }
+    if (c === '{') { braceDepth++; continue; }
+    if (c === '}') {
+      if (braceDepth === 0) offending.add('}');
+      else braceDepth--;
+      continue;
+    }
+    if (c === '(') { parenDepth++; continue; }
+    if (c === ')') {
+      if (parenDepth === 0) offending.add(')');
+      else parenDepth--;
+      continue;
+    }
+    if (c === '[') { bracketDepth++; continue; }
+    if (c === ']') {
+      if (bracketDepth === 0) offending.add(']');
+      else bracketDepth--;
+      continue;
+    }
+    if (c === '<') { angleDepth++; continue; }
+    if (c === '>') {
+      if (angleDepth === 0) offending.add('>');
+      else angleDepth--;
+      continue;
+    }
+    if (c === ';') {
+      if (braceDepth === 0) offending.add(';');
+      continue;
+    }
+    if (c === ',') {
+      if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 && angleDepth === 0) {
+        offending.add(',');
+      }
+      continue;
+    }
+    if (!SAFE_DOC_TYPE_CHAR.test(c)) offending.add(c);
+  }
+  if (quote) offending.add(quote);
+  if (braceDepth > 0) offending.add('{');
+  if (parenDepth > 0) offending.add('(');
+  if (bracketDepth > 0) offending.add('[');
+  if (angleDepth > 0) offending.add('<');
+  return [...offending];
+}
+
+/** Strip quoted string literals so `'GET' | 'POST'` aren't read as type names. */
+function stripQuotedLiterals(typeText) {
+  return typeText.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g, "''");
+}
 
 // Types resolvable without an import. A documented type naming anything else
 // generates a wrapper referring to a symbol prism cannot import for it.
 const PORTABLE_TYPE_NAMES = new Set([
   'Array', 'ReadonlyArray', 'Record', 'Partial', 'Required', 'Readonly', 'Pick',
   'Omit', 'Exclude', 'Extract', 'NonNullable', 'ReturnType', 'Parameters',
-  'InstanceType', 'Awaited', 'Uppercase', 'Lowercase', 'Capitalize',
+  'InstanceType', 'Awaited', 'Uppercase', 'Lowercase', 'Capitalize', 'Uncapitalize',
   'Date', 'Map', 'Set', 'WeakMap', 'WeakSet', 'Promise', 'RegExp', 'Error',
   'Function', 'Object', 'String', 'Number', 'Boolean', 'Symbol', 'BigInt',
-  'JSON', 'Math', 'Iterable', 'Iterator', 'ArrayBuffer', 'Blob', 'File', 'URL',
-  'Element', 'HTMLElement', 'Node', 'Event', 'CustomEvent', 'EventTarget',
+  'JSON', 'Math', 'Iterable', 'Iterator', 'ArrayBuffer', 'Blob', 'File', 'FileList',
+  'FormData', 'URL', 'URLSearchParams', 'AbortSignal', 'AbortController',
+  'Element', 'HTMLElement', 'SVGElement', 'Node', 'NodeList', 'DocumentFragment',
+  'ShadowRoot', 'DOMRect', 'CSSStyleSheet', 'ValidityState', 'ElementInternals',
+  'HTMLInputElement', 'HTMLButtonElement', 'HTMLSelectElement', 'HTMLTextAreaElement',
+  'HTMLFormElement', 'HTMLAnchorElement', 'HTMLImageElement', 'HTMLDialogElement',
+  'HTMLSlotElement', 'Event', 'CustomEvent', 'EventTarget', 'MouseEvent',
+  'KeyboardEvent', 'FocusEvent', 'PointerEvent', 'InputEvent', 'TouchEvent',
+  'WheelEvent', 'DragEvent', 'ClipboardEvent', 'AnimationEvent', 'TransitionEvent',
+  'SubmitEvent', 'ResizeObserverEntry', 'IntersectionObserverEntry',
 ]);
 
 /**
@@ -871,28 +1068,30 @@ function applyDocTypes(props, source, warn, tag, unparsed = new Set()) {
   let m;
   while ((m = tagPattern.exec(source)) !== null) {
     const bodyStart = m.index + m[0].length;
-    const raw = extractBalanced(source, bodyStart);
+    const raw = extractBalancedType(source, bodyStart);
     const afterBrace = bodyStart + raw.length + 1;
     tagPattern.lastIndex = afterBrace;
 
-    const nameMatch = /^\s+(\w+)/.exec(source.slice(afterBrace, afterBrace + 80));
+    // Supports `@prop {T} name` as well as optional JSDoc `@prop {T} [name]` / `[name=default]`.
+    const nameMatch = /^\s+(?:\[(\w+)(?:=[^\]]*)?\]|(\w+))/.exec(source.slice(afterBrace, afterBrace + 80));
     if (!nameMatch) continue;
-    const prop = byName.get(nameMatch[1]);
+    const propName = nameMatch[1] ?? nameMatch[2];
+    const prop = byName.get(propName);
     // A documented prop with no declaration behind it is the shape a silent
     // prop loss takes: the JSDoc still describes the component, the wrappers
     // no longer have the prop.
     if (!prop) {
       // Already reported, in more detail, as an unreadable declaration.
-      if (unparsed.has(nameMatch[1])) continue;
-      undeclared.push(nameMatch[1]);
+      if (unparsed.has(propName)) continue;
+      undeclared.push(propName);
       continue;
     }
 
     const typeText = raw.trim();
 
-    // A string-literal union drives the enum values, as before.
-    if (/^'[^']*'(\s*\|\s*'[^']*')*$/.test(typeText)) {
-      prop.values = [...new Set([...typeText.matchAll(/'([^']*)'/g)].map((v) => v[1]))];
+    // A string-literal union (single or double quotes) drives the enum values.
+    if (/^(?:'[^']*'|"[^"]*")(\s*\|\s*(?:'[^']*'|"[^"]*"))*$/.test(typeText)) {
+      prop.values = [...new Set([...typeText.matchAll(/'([^']*)'|"([^"]*)"/g)].map((v) => v[1] ?? v[2]))];
       continue;
     }
 
@@ -920,17 +1119,20 @@ function applyDocTypes(props, source, warn, tag, unparsed = new Set()) {
       );
       continue;
     }
-    if (!SAFE_DOC_TYPE.test(typeText)) {
-      const offending = [...new Set(typeText.split('').filter((c) => !SAFE_DOC_TYPE.test(c)))];
+    const offending = unsafeDocTypeChars(typeText);
+    if (offending.length > 0 || !SAFE_DOC_TYPE.test(typeText)) {
+      const chars = offending.length > 0
+        ? offending
+        : [...new Set(typeText.split('').filter((c) => !SAFE_DOC_TYPE_CHAR.test(c)))];
       warn(
         'unusable-doc-type',
-        `${tag ?? 'component'} prop "${prop.name}" has a documented type containing ${offending.map((c) => JSON.stringify(c)).join(', ')}, which prism won't emit into a type position — falling back to ${prop.type}.`,
-        { tag, prop: prop.name, reason: 'unsafe-characters', characters: offending }
+        `${tag ?? 'component'} prop "${prop.name}" has a documented type containing ${chars.map((c) => JSON.stringify(c)).join(', ')}, which prism won't emit into a type position — falling back to ${prop.type}.`,
+        { tag, prop: prop.name, reason: 'unsafe-characters', characters: chars }
       );
       continue;
     }
 
-    const unportable = [...new Set([...typeText.matchAll(/\b([A-Z]\w*)/g)].map((x) => x[1]))]
+    const unportable = [...new Set([...stripQuotedLiterals(typeText).matchAll(/\b([A-Z]\w*)/g)].map((x) => x[1]))]
       .filter((n) => !PORTABLE_TYPE_NAMES.has(n));
     if (unportable.length > 0) {
       warn(
@@ -1058,14 +1260,38 @@ function detectEnumValues(props, css, tag, warn) {
     if (prop.type !== 'String') continue;
 
     const values = new Set();
-    // Match :host([propName="value"]) patterns (single or double quotes)
-    const enumPattern = new RegExp(
-      `:host\\(\\[${prop.name}=["']([^"']+)["']\\]\\)`,
-      'g'
-    );
-    let match;
-    while ((match = enumPattern.exec(css)) !== null) {
-      values.add(match[1]);
+    // Match `:host(...)` with balanced parentheses so nested `:not(...)` inside
+    // `:host(:not([disabled])[variant="danger"])` doesn't terminate the scan early.
+    const hostBodies = [];
+    const hostRe = /:host\(/g;
+    let hm;
+    while ((hm = hostRe.exec(css)) !== null) {
+      let depth = 1;
+      let j = hm.index + hm[0].length;
+      while (j < css.length && depth > 0) {
+        if (css[j] === '"' || css[j] === "'") {
+          const q = css[j++];
+          while (j < css.length && css[j] !== q) j += css[j] === '\\' ? 2 : 1;
+        } else if (css[j] === '(') depth++;
+        else if (css[j] === ')') depth--;
+        j++;
+      }
+      if (depth === 0) {
+        hostBodies.push(css.slice(hm.index + hm[0].length, j - 1));
+        hostRe.lastIndex = j;
+      }
+    }
+
+    const attrNames = new Set([prop.name]);
+    if (prop.attribute) attrNames.add(prop.attribute);
+    for (const attr of attrNames) {
+      const attrPattern = new RegExp(`\\[${escapeRegExp(attr)}=["']([^"']+)["']\\]`, 'g');
+      for (const body of hostBodies) {
+        let match;
+        while ((match = attrPattern.exec(body)) !== null) {
+          values.add(match[1]);
+        }
+      }
     }
 
     const def = defaultStringValue(prop);
@@ -1143,30 +1369,67 @@ function dedentTemplate(str) {
  */
 function extractTemplateLiteral(str, startIdx) {
   let i = startIdx + 1; // skip opening backtick
-  let depth = 0; // depth of ${...} expressions
   let content = '';
 
   while (i < str.length) {
-    if (str[i] === '`' && depth === 0) {
-      // Closing backtick at top level — end of this template literal
+    const ch = str[i];
+    if (ch === '\\') {
+      content += str.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch === '`') {
       return { content, endIdx: i };
-    } else if (str[i] === '$' && str[i + 1] === '{') {
-      depth++;
+    }
+    if (ch === '$' && str[i + 1] === '{') {
+      // Scan the `${...}` expression with balanced `{...}`/strings/comments so
+      // an object literal like `classMap({ active: true })` cannot close the
+      // interpolation early, while still omitting nested template literals
+      // inside the expression (matching downstream placeholder handling).
       content += '${';
       i += 2;
-    } else if (str[i] === '}' && depth > 0) {
-      depth--;
-      content += '}';
-      i++;
-    } else if (str[i] === '`' && depth > 0) {
-      // Nested template literal inside an expression — skip it entirely
-      const nested = extractTemplateLiteral(str, i);
-      // Don't include nested template content — just skip past it
-      i = nested.endIdx + 1;
-    } else {
-      content += str[i];
-      i++;
+      let depth = 1;
+      while (i < str.length && depth > 0) {
+        const c = str[i];
+        if (c === '/' && str[i + 1] === '/') {
+          const nl = str.indexOf('\n', i);
+          const stop = nl === -1 ? str.length : nl + 1;
+          content += str.slice(i, stop);
+          i = stop;
+          continue;
+        }
+        if (c === '/' && str[i + 1] === '*') {
+          const close = str.indexOf('*/', i + 2);
+          const stop = close === -1 ? str.length : close + 2;
+          content += str.slice(i, stop);
+          i = stop;
+          continue;
+        }
+        if (c === '"' || c === "'") {
+          const end = skipString(str, i);
+          content += str.slice(i, end);
+          i = end;
+          continue;
+        }
+        if (c === '`') {
+          const nested = extractTemplateLiteral(str, i);
+          i = nested.endIdx + 1;
+          continue;
+        }
+        if (c === '{') { depth++; content += c; i++; continue; }
+        if (c === '}') {
+          depth--;
+          content += c;
+          i++;
+          continue;
+        }
+        content += c;
+        i++;
+      }
+      continue;
     }
+    content += ch;
+    i++;
   }
 
   return { content, endIdx: i };
@@ -1190,17 +1453,35 @@ function readInitializer(str, startIdx) {
   let depth = 0;
   while (i < str.length) {
     const ch = str[i];
+    if (ch === '/' && str[i + 1] === '/') {
+      const nl = str.indexOf('\n', i);
+      i = nl === -1 ? str.length : nl + 1;
+      continue;
+    }
+    if (ch === '/' && str[i + 1] === '*') {
+      const close = str.indexOf('*/', i + 2);
+      i = close === -1 ? str.length : close + 2;
+      continue;
+    }
     if (ch === '`') { i = extractTemplateLiteral(str, i).endIdx + 1; continue; }
     if (ch === "'" || ch === '"') {
-      const q = ch;
-      i++;
-      while (i < str.length && str[i] !== q) { if (str[i] === '\\') i++; i++; }
-      i++;
+      i = skipString(str, i);
       continue;
     }
     if (ch === '(' || ch === '[' || ch === '{') { depth++; i++; continue; }
-    if (ch === ')' || ch === ']' || ch === '}') { depth--; i++; continue; }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth === 0) break;
+      depth--;
+      i++;
+      continue;
+    }
     if (ch === ';' && depth === 0) break;
+    // Handle ASI (semicolon-less JS): stop at newline at depth 0 when the next
+    // statement starts with a declaration or control keyword.
+    if (ch === '\n' && depth === 0) {
+      const rest = str.slice(i + 1);
+      if (/^[ \t]*(?:const|let|var|return|if|for|while|switch|try|throw)\b/.test(rest)) break;
+    }
     i++;
   }
   return { text: str.slice(startIdx, i), endIdx: i };
@@ -1273,23 +1554,94 @@ function splitTernary(expr) {
  * Resolves `this.prop`, any number of leading `!`, and local aliases such as
  * `const hasText = !!this.text` that components commonly compute first.
  */
+/** Split `expr` at the first top-level occurrence of `op`, or null. */
+function splitTopLevelOp(expr, op) {
+  let depth = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const skipped = skipLiteral(expr, i);
+    if (skipped !== null) { i = skipped - 1; continue; }
+    const ch = expr[i];
+    if (ch === '(' || ch === '[' || ch === '{') { depth++; continue; }
+    if (ch === ')' || ch === ']' || ch === '}') { depth--; continue; }
+    if (depth === 0 && expr.startsWith(op, i)) {
+      return [expr.slice(0, i), expr.slice(i + op.length)];
+    }
+  }
+  return null;
+}
+
+/** Resolve a `this.prop` or local reference to its parsed primitive default. */
+function resolveDefaultLiteral(expr, defaults, locals, seen = new Set()) {
+  const t = expr.trim();
+  const prop = t.match(/^this\.(\w+)$/);
+  if (prop) {
+    if (!(prop[1] in defaults)) return { ok: false };
+    const raw = String(defaults[prop[1]] ?? '').trim();
+    if (!raw) return { ok: false };
+    return literalValue(raw);
+  }
+  const local = t.match(/^(\w+)$/);
+  if (local && locals.has(local[1]) && !seen.has(local[1])) {
+    const nextSeen = new Set(seen).add(local[1]);
+    return resolveDefaultLiteral(locals.get(local[1]), defaults, locals, nextSeen);
+  }
+  return literalValue(t);
+}
+
 function evalCondition(cond, defaults, locals, seen = new Set()) {
   let t = cond.trim();
+  while (t.startsWith('(') && t.endsWith(')') && endOfGroup(t, 1) === t.length - 1) {
+    t = t.slice(1, -1).trim();
+  }
+
+  // Top-level logical `||` / `&&`: only decide when *both* operands are
+  // decidable, so an expression mentioning an unknown/private state like
+  // `this.src && this._state !== 'error'` stays undecidable.
+  for (const op of ['||', '&&']) {
+    const parts = splitTopLevelOp(t, op);
+    if (parts) {
+      const left = evalCondition(parts[0], defaults, locals, new Set(seen));
+      const right = evalCondition(parts[1], defaults, locals, new Set(seen));
+      if (left === null || right === null) return null;
+      return op === '&&' ? (left && right) : (left || right);
+    }
+  }
+
   let negate = false;
   while (t.startsWith('!')) { negate = !negate; t = t.slice(1).trim(); }
+  if (negate) {
+    const inner = evalCondition(t, defaults, locals, seen);
+    return inner === null ? null : !inner;
+  }
+
+  // Literal comparisons: `this.type === 'textarea'`, `this.rows > 1`, etc.
+  const cmpMatch = /^(.+?)\s*(===|!==|==|!=|>=|<=|>|<)\s*(.+)$/.exec(t);
+  if (cmpMatch) {
+    const lhs = resolveDefaultLiteral(cmpMatch[1], defaults, locals, seen);
+    const rhs = resolveDefaultLiteral(cmpMatch[3], defaults, locals, seen);
+    if (!lhs.ok || !rhs.ok) return null;
+    switch (cmpMatch[2]) {
+      case '===': return lhs.value === rhs.value;
+      case '!==': return lhs.value !== rhs.value;
+      case '==':  return lhs.value == rhs.value;
+      case '!=':  return lhs.value != rhs.value;
+      case '>':   return lhs.value > rhs.value;
+      case '<':   return lhs.value < rhs.value;
+      case '>=':  return lhs.value >= rhs.value;
+      case '<=':  return lhs.value <= rhs.value;
+    }
+  }
 
   const prop = t.match(/^this\.(\w+)$/);
   if (prop) {
-    const value = isDefaultTruthy(defaults, prop[1]);
-    return negate ? !value : value;
+    if (prop[1].startsWith('_')) return null;
+    return isDefaultTruthy(defaults, prop[1]);
   }
 
   const local = t.match(/^(\w+)$/);
   if (local && locals.has(local[1]) && !seen.has(local[1])) {
     seen.add(local[1]);
-    const inner = evalCondition(locals.get(local[1]), defaults, locals, seen);
-    if (inner === null) return null;
-    return negate ? !inner : inner;
+    return evalCondition(locals.get(local[1]), defaults, locals, seen);
   }
 
   return null;
@@ -1316,19 +1668,14 @@ function resolveInitializer(init, defaults, locals) {
   const anyHtml = firstHtmlTemplate(init);
   if (anyHtml === null) return null;
 
-  // A branch is chosen by the condition's default, so
-  // `this.multiline ? html`<textarea>` : html`<input>`` yields the input when
-  // `multiline` defaults false, and `this.show ? html`…` : ''` yields nothing.
-  //
-  // An undecidable condition resolves to nothing at all — not an empty string.
-  // Leaving the reference unresolved hands it back to the interpolation pass,
-  // which already substitutes a placeholder or the component label for an
-  // otherwise-empty element. Collapsing it to '' here would suppress that and
-  // leave a blank element behind.
   const decided = evalCondition(ternary.cond, defaults, locals);
   if (decided === null) return null;
 
-  const content = firstHtmlTemplate(decided ? ternary.whenTrue : ternary.whenFalse);
+  const chosen = (decided ? ternary.whenTrue : ternary.whenFalse).trim();
+  // Recurse when the chosen branch is itself a nested ternary.
+  const nested = splitTernary(chosen);
+  if (nested) return resolveInitializer(chosen, defaults, locals);
+  const content = firstHtmlTemplate(chosen);
   return content === null ? '' : content;
 }
 
@@ -1349,44 +1696,14 @@ function resolveInitializer(init, defaults, locals) {
  * @param {Record<string, string>} [defaults={}] - prop name → default, for ternaries
  */
 function extractTemplate(source, defaults = {}) {
-  // Find `render() {` and use brace-matching to extract the full method body
-  const renderStart = source.match(/render\s*\(\s*\)\s*\{/);
+  // Find `render() {` (not `_render()` or `prerender()`) and use endOfGroup
+  // (skipping strings/templates/comments) to extract the full method body reliably.
+  const renderStart = source.match(/(?<![\w$.])render\s*\(\s*\)\s*\{/);
   if (!renderStart) return '';
 
   const openBraceIdx = renderStart.index + renderStart[0].length - 1;
-  let depth = 1;
-  let i = openBraceIdx + 1;
-  // Track template literals to avoid counting braces inside them
-  while (i < source.length && depth > 0) {
-    if (source[i] === '`') {
-      // Skip template literal (including nested ${...} expressions)
-      i++;
-      let exprDepth = 0;
-      while (i < source.length) {
-        if (source[i] === '\\') { i += 2; continue; }
-        if (source[i] === '$' && source[i + 1] === '{') { exprDepth++; i += 2; continue; }
-        if (source[i] === '}' && exprDepth > 0) { exprDepth--; i++; continue; }
-        if (source[i] === '`' && exprDepth === 0) { i++; break; }
-        i++;
-      }
-      continue;
-    }
-    if (source[i] === "'" || source[i] === '"') {
-      const q = source[i];
-      i++;
-      while (i < source.length && source[i] !== q) {
-        if (source[i] === '\\') i++;
-        i++;
-      }
-      i++;
-      continue;
-    }
-    if (source[i] === '{') depth++;
-    else if (source[i] === '}') depth--;
-    i++;
-  }
-
-  const body = source.slice(openBraceIdx + 1, i - 1);
+  const closeBraceIdx = endOfGroup(source, openBraceIdx + 1);
+  const body = source.slice(openBraceIdx + 1, closeBraceIdx);
 
   // Collect variable assignments whose initializer produces markup. The whole
   // initializer is read rather than requiring `= html\`` directly, so a template
@@ -1394,8 +1711,17 @@ function extractTemplate(source, defaults = {}) {
   const varTemplates = new Map();
   // Every declaration is recorded, not just the markup-producing ones: a
   // template's condition is often a local computed a line earlier
-  // (`const hasText = !!this.text`), and resolving it needs that binding.
+  // (`const hasText = !!this.text` or `const { multiline } = this`).
   const locals = new Map();
+
+  // Support `const { a, b: alias } = this;` destructuring.
+  for (const d of body.matchAll(/(?:const|let|var)\s*\{([^}]+)\}\s*=\s*this\b/g)) {
+    for (const part of d[1].split(',')) {
+      const m = /^\s*(\w+)(?:\s*:\s*(\w+))?/.exec(part);
+      if (m) locals.set(m[2] ?? m[1], `this.${m[1]}`);
+    }
+  }
+
   const varPattern = /(?:const|let|var)\s+(\w+)\s*=/g;
   let varMatch;
   while ((varMatch = varPattern.exec(body)) !== null) {
@@ -1407,43 +1733,61 @@ function extractTemplate(source, defaults = {}) {
     varPattern.lastIndex = init.endIdx;
   }
 
-  // Find return html`...` — prefer the last return statement (default branch)
+  // Find return html`...` — prefer the last top-level return statement (default
+  // branch). Advance lastIndex past the template literal so nested `.map()`
+  // callbacks returning inner `html` templates never replace the outer template.
   const returnPattern = /return\s+html`/g;
   let returnMatch;
   const returnTemplates = [];
   while ((returnMatch = returnPattern.exec(body)) !== null) {
     const backtickIdx = returnMatch.index + returnMatch[0].length - 1;
-    const { content } = extractTemplateLiteral(body, backtickIdx);
+    const { content, endIdx } = extractTemplateLiteral(body, backtickIdx);
     returnTemplates.push(content);
+    returnPattern.lastIndex = endIdx + 1;
   }
 
-  if (returnTemplates.length === 0) {
-    // No return — fall back to extracting all html`` blocks
-    const htmlPattern = /html`/g;
-    let match;
-    const parts = [];
-    while ((match = htmlPattern.exec(body)) !== null) {
-      const backtickIdx = match.index + match[0].length - 1;
-      const { content } = extractTemplateLiteral(body, backtickIdx);
-      parts.push(content);
+  let template;
+  if (returnTemplates.length > 0) {
+    // Use the last return template (typically the non-conditional / default branch)
+    template = returnTemplates[returnTemplates.length - 1];
+  } else {
+    // Support ternary returns like `return this.href ? html`<a>...` : html`<button>...``.
+    let resolvedReturn = null;
+    const anyReturn = /\breturn\s+/g;
+    let rm;
+    while ((rm = anyReturn.exec(body)) !== null) {
+      const init = readInitializer(body, rm.index + rm[0].length);
+      const chosen = resolveInitializer(init.text, defaults, locals);
+      if (chosen !== null) resolvedReturn = chosen;
+      anyReturn.lastIndex = init.endIdx;
     }
-    return parts.join('\n');
+    if (resolvedReturn !== null) {
+      template = resolvedReturn;
+    } else {
+      // No return — fall back to extracting all top-level html`` blocks
+      const htmlPattern = /html`/g;
+      let match;
+      const parts = [];
+      while ((match = htmlPattern.exec(body)) !== null) {
+        const backtickIdx = match.index + match[0].length - 1;
+        const { content, endIdx } = extractTemplateLiteral(body, backtickIdx);
+        parts.push(content);
+        htmlPattern.lastIndex = endIdx + 1;
+      }
+      return parts.join('\n');
+    }
   }
-
-  // Use the last return template (typically the non-conditional / default branch)
-  let template = returnTemplates[returnTemplates.length - 1];
 
   // Inline variable templates: replace ${varName} with the variable's dedented
-  // html content. A multi-line block is re-indented to the interpolation's own
-  // column first — dedenting alone aligns the opening tag but leaves every
-  // continuation line at the variable declaration's original indentation.
+  // html content. Callback form prevents `$&` / `$$` in `dedented` from being
+  // treated as String.prototype.replace replacement directives.
   for (const [name, content] of varTemplates) {
     const dedented = dedentTemplate(content);
     template = template.replace(
       new RegExp(`^([ \\t]*)\\$\\{${name}\\}`, 'gm'),
       (_m, indent) => indent + dedented.split('\n').join('\n' + indent)
     );
-    template = template.replace(new RegExp(`\\$\\{${name}\\}`, 'g'), dedented);
+    template = template.replace(new RegExp(`\\$\\{${name}\\}`, 'g'), () => dedented);
   }
 
   // An attribute bound to a local built as a string — `class=${classes}` with
@@ -1454,9 +1798,17 @@ function extractTemplate(source, defaults = {}) {
   // `card` class carries.
   template = template.replace(/(\s[\w-]+)=\$\{(\w+)\}/g, (whole, attr, name) => {
     const init = locals.get(name)?.trim();
-    const literal = init && (/^`([\s\S]*)`$/.exec(init) ?? /^'([^'\\]*)'$/.exec(init) ?? /^"([^"\\]*)"$/.exec(init));
-    if (!literal || literal[1].includes('"')) return whole;
-    return `${attr}="${literal[1]}"`;
+    if (!init) return whole;
+    let inner = null;
+    if (init.startsWith('`')) {
+      const parsed = extractTemplateLiteral(init, 0);
+      if (parsed.endIdx === init.length - 1) inner = parsed.content;
+    } else {
+      const quoted = /^'([^'\\]*)'$/.exec(init) ?? /^"([^"\\]*)"$/.exec(init);
+      if (quoted) inner = quoted[1];
+    }
+    if (inner === null || inner.includes('"')) return whole;
+    return `${attr}="${inner}"`;
   });
 
   return template;
@@ -1480,13 +1832,39 @@ function extractTemplate(source, defaults = {}) {
  * @param {string} [source] - full file, for `@slot` JSDoc tags
  * @returns {{ slots: string[], hasDefaultSlot: boolean }}
  */
-function extractSlots(template, source = '') {
-  // Scanned over the raw source, not just the extracted template.
-  // `extractTemplate` skips nested html`` inside `${}`, so a default slot in a
-  // conditional branch does not appear there at all — and reading that absence
-  // as "no default slot" deletes children from every wrapper. The source
-  // contains every template in the file, branches included.
-  const haystack = `${template}\n${source}`;
+/** Strip JS comments while preserving strings and template literals. */
+function stripJSComments(source) {
+  let out = '';
+  let i = 0;
+  while (i < source.length) {
+    const c = source[i];
+    if (c === '"' || c === "'" || c === '`') {
+      const end = skipString(source, i);
+      out += source.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (c === '/' && source[i + 1] === '/') {
+      const nl = source.indexOf('\n', i);
+      i = nl === -1 ? source.length : nl;
+      continue;
+    }
+    if (c === '/' && source[i + 1] === '*') {
+      const close = source.indexOf('*/', i + 2);
+      i = close === -1 ? source.length : close + 2;
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
+function extractSlots(template, source = '', warn = null, tag = undefined) {
+  // Strip JS comments from `source` when scanning for markup `<slot>` tags so
+  // prose like `/** No default <slot> provided. @slot none */` doesn't falsely
+  // trigger `hasDefaultSlot` or `slot-none-contradicted`.
+  const haystack = `${template}\n${stripJSComments(source)}`;
 
   // Names built at runtime — `name="item-${index}"` on a virtualised list — are
   // one dynamic family, not a slot a wrapper can declare. Recording the literal
@@ -1500,11 +1878,21 @@ function extractSlots(template, source = '') {
   // is rendered somewhere this parser can't see — a base class, a mixin, an
   // imported helper. Only markup we actually read justifies removing anything.
   const inMarkup = new Set();
+  const invalidSeen = new Set();
   // Template first so the common case keeps render order; the source pass then
   // adds anything the template didn't show.
   for (const text of [template, haystack]) {
     for (const m of text.matchAll(/<slot\b[^>]*?\bname\s*=\s*["']([^"']+)["']/g)) {
-      if (!isDynamic(m[1])) inMarkup.add(m[1]);
+      const name = m[1];
+      if (isDynamic(name)) continue;
+      if (!VALID_SLOT.test(name)) {
+        if (!invalidSeen.has(name)) {
+          invalidSeen.add(name);
+          warn?.('invalid-slot', `ignoring slot with invalid name "${name}"`, { tag });
+        }
+        continue;
+      }
+      inMarkup.add(name);
     }
   }
   const named = new Set(inMarkup);
@@ -1514,8 +1902,17 @@ function extractSlots(template, source = '') {
   // `@slot item-${index}` documents a dynamic family; the name regex would stop
   // at the `$` and record a phantom `item-` slot. JSDoc has no grammar for this,
   // so anything followed by an expression is skipped rather than guessed at.
-  for (const m of source.matchAll(/@slot\s+([A-Za-z_][\w-]*)(\$\{)?/g)) {
-    if (!m[2]) named.add(m[1]);
+  for (const m of source.matchAll(/@slot[ \t]+([^\s]+)/g)) {
+    const raw = m[1];
+    if (/^[-—–*]/.test(raw) || isDynamic(raw)) continue;
+    if (!VALID_SLOT.test(raw)) {
+      if (!invalidSeen.has(raw)) {
+        invalidSeen.add(raw);
+        warn?.('invalid-slot', `ignoring slot with invalid name "${raw}"`, { tag });
+      }
+      continue;
+    }
+    named.add(raw);
   }
   // `@slot none` is the author asserting there is no default slot — the one
   // piece of evidence this parser cannot gather for itself. Absence of a
@@ -1556,14 +1953,16 @@ function classify(source, events, tag, overrides = {}) {
   // The raw evidence, gathered regardless of which layer decides. Kept on the
   // meta so a later pass can ask "how interactive is this really?" without
   // re-reading the file.
-  const handlerRe = /@(click|input|change|keydown|keyup|submit|focus(?:in|out)?|blur)\s*=/g;
+  const handlerRe = /@(click|input|change|keydown|keyup|submit|focus(?:in|out)?|blur|pointer(?:down|up|move|enter|leave|cancel)|mouse(?:down|up|move|enter|leave)|touch(?:start|end|move|cancel)|drag(?:start|over|enter|leave|end)?|drop|toggle|close|cancel|invalid)\s*=/g;
   const matches = [...source.matchAll(handlerRe)];
+  const hostCSSBlocks = [...source.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/:host\s*\{([^}]*)\}/g)];
+  const hostDisplayNone = hostCSSBlocks.some((m) => /(?<![\w-])display\s*:\s*none\b/.test(m[1]));
   const signals = {
     handlers: [...new Set(matches.map((m) => m[1]))],
     handlerCount: matches.length,
     events: events.length,
-    imperativeDOM: /this\.shadowRoot\.querySelector/.test(source),
-    hostDisplayNone: /:host\s*\{[^}]*display:\s*none/.test(source),
+    imperativeDOM: /this\.(?:shadowRoot|renderRoot)\??\.querySelector/.test(source),
+    hostDisplayNone,
   };
 
   // Layer 0: config overrides. Durable — unlike the JSDoc tag below, this can't
@@ -1609,8 +2008,8 @@ function extractHostDisplay(css) {
     const afterHost = css.slice(match.index + 5, match.index + 6);
     if (afterHost === '(') continue;
 
-    const block = match[1];
-    const displayMatch = block.match(/display\s*:\s*([^;]+)/);
+    const block = match[1].replace(/\/\*[\s\S]*?\*\//g, '');
+    const displayMatch = block.match(/(?<![\w-])display\s*:\s*([^;]+)/);
     if (displayMatch) {
       return displayMatch[1].trim();
     }
@@ -1656,9 +2055,60 @@ const LIFECYCLE_METHODS = new Set([
  *   start: number, end: number }> }}
  */
 function scanClassMembers(source, className) {
-  const header = new RegExp(`class\\s+${className}\\b[^{]*\\{`).exec(source);
-  if (!header) return null;
-  const start = header.index + header[0].length;
+  // Locate `class <className>` outside JS comments and strings so JSDoc prose
+  // mentioning `class ArcFoo` never hijacks the class body scan.
+  const classRe = new RegExp(`^class\\s+${escapeRegExp(className)}\\b`);
+  let openIdx = -1;
+  for (let p = 0; p < source.length; ) {
+    const ch = source[p];
+    if (ch === '"' || ch === "'" || ch === '`') { p = skipString(source, p); continue; }
+    if (ch === '/' && source[p + 1] === '/') {
+      const nl = source.indexOf('\n', p);
+      p = nl === -1 ? source.length : nl + 1;
+      continue;
+    }
+    if (ch === '/' && source[p + 1] === '*') {
+      const close = source.indexOf('*/', p + 2);
+      p = close === -1 ? source.length : close + 2;
+      continue;
+    }
+    if (ch === 'c' && (p === 0 || !/[\w$.]/.test(source[p - 1]))) {
+      const m = classRe.exec(source.slice(p, p + className.length + 32));
+      if (m) {
+        openIdx = p + m[0].length;
+        break;
+      }
+    }
+    p++;
+  }
+  if (openIdx === -1) return null;
+  // Scan past `extends Mixin(LitElement, { ... })` with balanced grouping so a
+  // `{` inside a mixin option object isn't mistaken for the class body start.
+  let headDepth = 0;
+  while (openIdx < source.length) {
+    const c = source[openIdx];
+    if (c === '/' && source[openIdx + 1] === '/') {
+      const nl = source.indexOf('\n', openIdx);
+      openIdx = nl === -1 ? source.length : nl + 1;
+      continue;
+    }
+    if (c === '/' && source[openIdx + 1] === '*') {
+      const close = source.indexOf('*/', openIdx + 2);
+      openIdx = close === -1 ? source.length : close + 2;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') { openIdx = skipString(source, openIdx); continue; }
+    if (c === '(' || c === '[') { headDepth++; openIdx++; continue; }
+    if (c === ')' || c === ']') { headDepth--; openIdx++; continue; }
+    if (c === '{') {
+      if (headDepth === 0) break;
+      openIdx = endOfGroup(source, openIdx + 1) + 1;
+      continue;
+    }
+    openIdx++;
+  }
+  if (source[openIdx] !== '{') return null;
+  const start = openIdx + 1;
   const end = endOfGroup(source, start);
   const members = [];
 
@@ -1754,8 +2204,8 @@ function endOfFieldValue(source, from, end) {
     const c = source[i];
     if (c === '"' || c === "'" || c === '`') { i = skipString(source, i); continue; }
     if (c === '/' && source[i + 1] === '/') {
+      if (depth === 0) return i;
       const nl = source.indexOf('\n', i);
-      if (depth === 0) return nl === -1 ? end : nl;
       i = nl === -1 ? end : nl + 1;
       continue;
     }
@@ -1765,8 +2215,20 @@ function endOfFieldValue(source, from, end) {
       continue;
     }
     if (c === '{' || c === '[' || c === '(') { depth++; i++; continue; }
-    if (c === '}' || c === ']' || c === ')') { depth--; i++; continue; }
-    if (depth === 0 && (c === ';' || c === '\n')) return i;
+    if (c === '}' || c === ']' || c === ')') {
+      if (depth === 0) return i;
+      depth--;
+      i++;
+      continue;
+    }
+    if (depth === 0 && c === ';') return i;
+    if (depth === 0 && c === '\n') {
+      // Check whether the next non-blank line continues this expression with a
+      // leading binary/ternary/member operator (`+`, `-`, `*`, `/` not `//`/`/*`,
+      // `?`, `:`, `&&`, `||`, `??`, `.`).
+      const rest = source.slice(i + 1, end);
+      if (!/^[ \t]*(?:\+|-|\*|\/(?![/*])|\?|:|&&|\|\||\?\?|\.)/.test(rest)) return i;
+    }
     i++;
   }
   return end;
@@ -1874,7 +2336,7 @@ function announcedProp(source, klass, propNames, assigned, at, value) {
   const body = source.slice(member.start, member.end);
   // `value` is already known to be a plain identifier, so it is safe to build
   // a pattern from.
-  const pattern = new RegExp(`this\\.([A-Za-z_$][\\w$]*)\\s*=\\s*${value}\\s*(?:[;,)\\]}]|$)`, 'gm');
+  const pattern = new RegExp(`this\\.([A-Za-z_$][\\w$]*)\\s*=\\s*${escapeRegExp(value)}\\s*(?:[;,)\\]}]|$)`, 'gm');
   const found = new Set();
   for (const m of body.matchAll(pattern)) {
     if (propNames.has(m[1])) found.add(m[1]);
@@ -1908,6 +2370,7 @@ function extractEvents(source, warn, tag, props = [], klass = null) {
   const events = new Set();
   const eventDetails = {};
   const eventWrites = {};
+  const eventTypes = {};
   const propNames = new Set(props.map((p) => p.name));
   const assigned = selfAssignedProps(source, klass, propNames);
   const eventPattern = /dispatchEvent\(\s*new\s+CustomEvent\(\s*['"]([^'"]+)['"]/g;
@@ -1943,27 +2406,50 @@ function extractEvents(source, warn, tag, props = [], klass = null) {
     }
   }
 
-  // Documented events prism found no dispatch for. Dispatch sites stay
-  // authoritative — they carry the `detail` shape two-way bindings derive from,
-  // a `@fires` tag carries nothing — but absence of dispatch sites is not
-  // evidence of absence: a component dispatching from a helper module, or from
-  // a base class prism was never pointed at, fires the events anyway. And the
-  // two ways of being wrong are not equal: a handler prop for an event that
-  // never fires is an unused optional member; a missing one is a consumer's
-  // handler that silently never runs. So a documented event is believed.
-  for (const name of source.matchAll(/@fires\s+(?:\{[^}]*\}\s+)?([\w-]+)/g)) {
-    const event = name[1];
-    if (events.has(event)) continue;
+  // Documented `@fires {CustomEvent<Detail>} event-name` tags. Extracts both
+  // undocumented-dispatch event names and safe, portable payload types so
+  // wrappers can emit `CustomEvent<Detail>` instead of untyped `CustomEvent`.
+  const firesPattern = /@fires\s+/g;
+  let fm;
+  while ((fm = firesPattern.exec(source)) !== null) {
+    let pos = fm.index + fm[0].length;
+    let rawType = '';
+    if (source[pos] === '{') {
+      const rawExtracted = extractBalancedType(source, pos + 1);
+      rawType = rawExtracted.trim();
+      pos += rawExtracted.length + 2;
+      while (pos < source.length && /[ \t]/.test(source[pos])) pos++;
+    }
+    const nameMatch = /^([\w-]+)/.exec(source.slice(pos, pos + 120));
+    if (!nameMatch) continue;
+    const event = nameMatch[1];
     if (!VALID_EVENT.test(event)) {
-      warn('invalid-event', `ignoring documented event with invalid name "${event}"`, { tag });
+      if (!events.has(event)) {
+        warn('invalid-event', `ignoring documented event with invalid name "${event}"`, { tag });
+      }
       continue;
     }
-    events.add(event);
-    // No detail keys, deliberately: the tag doesn't state a payload, and
-    // inventing one would derive a two-way binding from nothing.
+    if (!events.has(event)) events.add(event);
+
+    // Extract payload type from `CustomEvent<T>` when safe & portable.
+    if (rawType && !eventTypes[event]) {
+      const ceMatch = /^CustomEvent<\s*([\s\S]+?)\s*>$/.exec(rawType);
+      const detail = ceMatch ? ceMatch[1].trim() : '';
+      if (
+        detail &&
+        !/\n/.test(detail) &&
+        detail.length <= MAX_DOC_TYPE &&
+        unsafeDocTypeChars(detail).length === 0 &&
+        SAFE_DOC_TYPE.test(detail)
+      ) {
+        const unportable = [...new Set([...stripQuotedLiterals(detail).matchAll(/\b([A-Z]\w*)/g)].map((x) => x[1]))]
+          .filter((n) => !PORTABLE_TYPE_NAMES.has(n));
+        if (unportable.length === 0) eventTypes[event] = detail;
+      }
+    }
   }
 
-  return { events: [...events], eventDetails, eventWrites };
+  return { events: [...events], eventDetails, eventWrites, eventTypes };
 }
 
 /**
@@ -2081,6 +2567,16 @@ function skipString(source, start) {
       i += 2;
       while (i < source.length && depth > 0) {
         const c = source[i];
+        if (c === '/' && source[i + 1] === '/') {
+          const nl = source.indexOf('\n', i);
+          i = nl === -1 ? source.length : nl + 1;
+          continue;
+        }
+        if (c === '/' && source[i + 1] === '*') {
+          const close = source.indexOf('*/', i + 2);
+          i = close === -1 ? source.length : close + 2;
+          continue;
+        }
         if (c === '"' || c === "'" || c === '`') { i = skipString(source, i); continue; }
         if (c === '{') depth++;
         else if (c === '}') depth--;

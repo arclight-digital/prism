@@ -414,3 +414,105 @@ describe('style attributes with unresolved interpolations', () => {
     expect(out).toContain('class="base ');
   });
 });
+
+describe('generateHTML — audit hardening', () => {
+  it('preserves semicolons inside url("data:image/svg+xml;...") declarations', () => {
+    const meta = {
+      ...baseMeta,
+      tag: 'arc-icon-bg',
+      className: 'ArcIconBg',
+      pascalName: 'IconBg',
+      css: `.icon { background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'/>"); width: 16px; }`,
+      template: '<span class="icon"></span>',
+    };
+    const out = generateHTML(meta, { outDir: 'out/html', prefix: 'arc', inlineVariant: true }, tmpDir);
+    const inline = readFileSync(out.results.find((r) => r.path.endsWith('.inline.html')).path, 'utf-8');
+    expect(inline).toContain('data:image/svg+xml;utf8,');
+    expect(inline).toContain('width: 16px');
+  });
+
+  it('preserves @keyframes and @media rules inside the inline <style> block', () => {
+    const meta = {
+      ...baseMeta,
+      tag: 'arc-spinner',
+      className: 'ArcSpinner',
+      pascalName: 'Spinner',
+      css: `
+        :host { display: inline-block; }
+        .ring { animation: spin 1s linear infinite; }
+        @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+        @media (prefers-reduced-motion: reduce) { .ring { animation: none; } }
+      `,
+      template: '<span class="ring"></span>',
+    };
+    const out = generateHTML(meta, { outDir: 'out/html', prefix: 'arc', inlineVariant: true }, tmpDir);
+    const inline = readFileSync(out.results.find((r) => r.path.endsWith('.inline.html')).path, 'utf-8');
+    expect(inline).toContain('@keyframes');
+    expect(inline).toContain('@media (prefers-reduced-motion: reduce)');
+  });
+
+  it('resolves unconditional :host custom properties even without runtimeStyles', () => {
+    const meta = {
+      ...baseMeta,
+      tag: 'arc-chip',
+      className: 'ArcChip',
+      pascalName: 'Chip',
+      css: `:host { --_chip-bg: #112233; display: inline-flex; } .chip { background: var(--_chip-bg); }`,
+      template: '<span class="chip"><slot></slot></span>',
+    };
+    const out = generateHTML(meta, { outDir: 'out/html', prefix: 'arc', inlineVariant: true }, tmpDir);
+    const inline = readFileSync(out.results.find((r) => r.path.endsWith('.inline.html')).path, 'utf-8');
+    expect(inline).toContain('background: #112233');
+    expect(inline).not.toContain('var(--_chip-bg)');
+  });
+
+  it('replaces single-quoted and attributed <slot> tags cleanly', () => {
+    const meta = {
+      ...baseMeta,
+      tag: 'arc-pill',
+      className: 'ArcPill',
+      pascalName: 'Pill',
+      css: '.pill { display: flex; }',
+      template: `<div class="pill"><slot class="icon" name='prefix'></slot><slot class="body"></slot></div>`,
+    };
+    const out = generateHTML(meta, { outDir: 'out/html', prefix: 'arc' }, tmpDir);
+    const html = readFileSync(out.results[0].path, 'utf-8');
+    expect(html).not.toContain('<slot');
+    expect(html).toContain('Pill');
+  });
+});
+
+describe('generateHTML — challenger edge cases', () => {
+  it('escapes quotes in inline style attributes, preserves nested @supports/@container, handles :host-context lists, unquoted Lit attrs, and element slot fallbacks', () => {
+    const meta = {
+      ...baseMeta,
+      tag: 'arc-quote',
+      className: 'ArcQuote',
+      pascalName: 'Quote',
+      css: `
+        :host { font-family: "Inter", sans-serif; display: block; }
+        :host-context(.dark), :host { padding: 8px; }
+        @supports (container-type: inline-size) {
+          @container (min-width: 400px) {
+            .body { display: grid; }
+          }
+        }
+      `,
+      template: '<div class="body"><button ?disabled=false>Ok</button><slot><span class="empty">Fallback</span></slot></div>',
+    };
+    const out = generateHTML(meta, { outDir: 'out/html', prefix: 'arc', inlineVariant: true }, tmpDir);
+    const ext = readFileSync(out.results.find((r) => !r.path.endsWith('.inline.html')).path, 'utf-8');
+    const inline = readFileSync(out.results.find((r) => r.path.endsWith('.inline.html')).path, 'utf-8');
+
+    // Unquoted `?disabled=false` must NOT eat `>` on `<button>`.
+    expect(ext).toContain('<button>Ok</button>');
+    // Element fallback inside default `<slot>` is unwrapped (no raw `<slot>`).
+    expect(ext).not.toContain('<slot');
+    expect(ext).toContain('<span class="empty">Fallback</span>');
+    // Double quotes inside `style="..."` escaped as `&quot;`.
+    expect(inline).toContain('style="font-family: &quot;Inter&quot;, sans-serif; display: block; padding: 8px"');
+    // Nested `@supports` + `@container` preserved intact.
+    expect(inline).toContain('@supports (container-type: inline-size)');
+    expect(inline).toContain('@container (min-width: 400px)');
+  });
+});

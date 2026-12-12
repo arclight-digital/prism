@@ -175,37 +175,64 @@ export function resolveTokens(css, tokenMap) {
   function resolveValue(value, chain) {
     let out = '';
     let i = 0;
-    for (;;) {
-      const at = value.indexOf('var(', i);
-      if (at === -1) return out + value.slice(i);
-      // `var(` inside a longer identifier (`--my-var(`) is not a var() call.
-      if (at > 0 && /[\w-]/.test(value[at - 1])) {
-        out += value.slice(i, at + 4);
-        i = at + 4;
+    while (i < value.length) {
+      const ch = value[i];
+      // Preserve CSS comments and quoted strings verbatim so an unclosed
+      // `var(` inside a comment or string never aborts resolution for the rest
+      // of the stylesheet.
+      if (ch === '/' && value[i + 1] === '*') {
+        const end = value.indexOf('*/', i + 2);
+        const stop = end === -1 ? value.length : end + 2;
+        out += value.slice(i, stop);
+        i = stop;
         continue;
       }
-      let depth = 1;
-      let comma = -1;
-      let j = at + 4;
-      for (; j < value.length && depth > 0; j++) {
-        const ch = value[j];
-        if (ch === '(') depth++;
-        else if (ch === ')') depth--;
-        else if (ch === ',' && depth === 1 && comma === -1) comma = j;
+      if (ch === '"' || ch === "'") {
+        let j = i + 1;
+        while (j < value.length && value[j] !== ch) j += value[j] === '\\' ? 2 : 1;
+        const stop = Math.min(j + 1, value.length);
+        out += value.slice(i, stop);
+        i = stop;
+        continue;
       }
-      if (depth > 0) return out + value.slice(i); // Unbalanced — leave the rest as is
-      const close = j - 1;
-      const full = value.slice(at, close + 1);
-      const name = value.slice(at + 4, comma === -1 ? close : comma).trim();
-      out += value.slice(i, at);
-      if (/^--[\w-]+$/.test(name)) {
-        const fallback = comma === -1 ? undefined : value.slice(comma + 1, close).trim();
-        out += resolveVar(name, fallback, full, chain);
-      } else {
-        out += full;
+      if (
+        value.startsWith('var(', i) &&
+        (i === 0 || !/[\w-]/.test(value[i - 1]))
+      ) {
+        let depth = 1;
+        let comma = -1;
+        let j = i + 4;
+        for (; j < value.length && depth > 0; j++) {
+          const c = value[j];
+          if (c === '"' || c === "'") {
+            j++;
+            while (j < value.length && value[j] !== c) j += value[j] === '\\' ? 2 : 1;
+          } else if (c === '(') depth++;
+          else if (c === ')') depth--;
+          else if (c === ',' && depth === 1 && comma === -1) comma = j;
+        }
+        if (depth > 0) {
+          // Unbalanced — emit `var(` literally and keep scanning.
+          out += 'var(';
+          i += 4;
+          continue;
+        }
+        const close = j - 1;
+        const full = value.slice(i, close + 1);
+        const name = value.slice(i + 4, comma === -1 ? close : comma).trim();
+        if (/^--[\w-]+$/.test(name)) {
+          const fallback = comma === -1 ? undefined : value.slice(comma + 1, close).trim();
+          out += resolveVar(name, fallback, full, chain);
+        } else {
+          out += full;
+        }
+        i = close + 1;
+        continue;
       }
-      i = close + 1;
+      out += ch;
+      i++;
     }
+    return out;
   }
 
   return resolveValue(css, new Set());

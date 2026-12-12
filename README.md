@@ -51,7 +51,7 @@ Prism generates:
 | **Vue 3** | `.vue` SFC with `defineProps` generics and `withDefaults` |
 | **Svelte 5** | `.svelte` component using `$props()` runes |
 | **Angular** | Standalone component attached to the element itself, with `@Input()` accessor pairs and a `ControlValueAccessor` for form-associated elements |
-| **Solid** | `.tsx` component using `splitProps()` for reactivity-safe forwarding |
+| **Solid 2** | `.tsx` component using `omit()` and static `dynamic()` from `@solidjs/web` |
 | **Preact** | `.tsx` component with native custom-element support |
 | **HTML** | Static snippet wrapped in a `<span>` or `<div>` (based on host display), slots replaced with placeholder text |
 | **Inline HTML** | Same snippet with all `var()` tokens resolved and styles inlined |
@@ -64,7 +64,7 @@ Props, defaults, types, events, and interactivity level are extracted automatica
 
 - **Enum unions** come from a `@prop {'primary' | 'secondary'} variant` JSDoc tag, or failing that are inferred from `:host([variant="value"])` CSS patterns plus the prop's own default.
 - **Complex types** in a non-union `@prop` tag are emitted verbatim, so a `series` prop can be `Array<{label: string, data: number[]}>` rather than `unknown[]`.
-- **Custom events** (`dispatchEvent(new CustomEvent('arc-change'))`) become typed handler props in every wrapper — `onArcChange` in React/Solid/Preact, a wired `defineEmits` listener in Vue, an `@Output()` in Angular. Preact binds through a ref effect, since its `on*` convention can't reach hyphenated event names.
+- **Custom events** (`dispatchEvent(new CustomEvent('arc-change'))`) become typed handler props in every wrapper — `onArcChange` in React/Solid/Preact, a wired `defineEmits` listener in Vue, an `@Output()` in Angular. Solid 2 and Preact bind through ref callbacks/effects, since neither's `on*` convention can reach hyphenated event names.
 
 ## Installation
 
@@ -357,7 +357,7 @@ jsxTypes: {
 },
 ```
 
-A documented union stays a union, so a wrong enum value is a compile error — most of what the file is worth. The base attribute set is per framework: Solid carries `on:` (how a custom event is reached from JSX with no ref), `prop:`, `attr:`, `use:`, and `classList`; Preact's `on${string}` stays loose because Preact lowercases handler names and can't reach dashed events from a prop; React takes `className` and `tabIndex`. Each element is typed under both its property and attribute spellings, since Lit *lowercases* names (`confirmLabel` &rarr; `confirmlabel`) and both forms work.
+A documented union stays a union, so a wrong enum value is a compile error — most of what the file is worth. The base attribute set is per framework: Solid 2 extends `@solidjs/web`'s `JSX.HTMLAttributes` and emits typed `prop:*` property bindings (Solid 2 removed `on:`, `attr:`, `bool:`, `use:`, and `classList`); Preact's `on${string}` stays loose because Preact lowercases handler names and can't reach dashed events from a prop; React takes `className` and `tabIndex`. Each element is typed under both its property and attribute spellings, since Lit *lowercases* names (`confirmLabel` &rarr; `confirmlabel`) and both forms work.
 
 `wcPackage` is the package name written into the activation instructions, inherited from the framework sections; it must be set explicitly when those sections name different packages or none is configured. If you already generate these files yourself, prism won't overwrite them — it reports `jsx-types-not-written` instead. Delete your copy once compared, and prism owns the path from the next run (or acknowledge the code to keep yours).
 

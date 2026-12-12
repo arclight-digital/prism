@@ -166,3 +166,95 @@ describe('config validation', () => {
     })).not.toThrow();
   });
 });
+
+describe('generateExportsMap — audit regressions', () => {
+  it('preserves custom non-component entries while dropping removed components', () => {
+    const { section, read } = scaffold('react', '.ts');
+    const pkgPath = join(tmpDir, 'packages', 'react', 'package.json');
+    writeFileSync(
+      pkgPath,
+      `${JSON.stringify({
+        name: 'pkg-react',
+        exports: {
+          './package.json': './package.json',
+          './styles.css': './dist/styles.css',
+          './RemovedComp': { types: './dist/input/RemovedComp.d.ts', default: './dist/input/RemovedComp.js' },
+        },
+      }, null, 2)}\n`,
+    );
+
+    generateExportsMap('react', section, config, tmpDir);
+    const exp = read().exports;
+    expect(exp['./package.json']).toBe('./package.json');
+    expect(exp['./styles.css']).toBe('./dist/styles.css');
+    expect(exp['./RemovedComp']).toBeUndefined();
+    expect(exp['./Button']).toBeDefined();
+  });
+
+  it('computes source prefix dynamically from outDir relative to packageJson', () => {
+    const pkgDir = join(tmpDir, 'packages', 'solid');
+    const libDir = join(pkgDir, 'lib');
+    mkdirSync(join(libDir, 'input'), { recursive: true });
+    writeFileSync(join(libDir, 'index.ts'), '');
+    writeFileSync(join(libDir, 'input', 'index.ts'), '');
+    writeFileSync(join(libDir, 'input', 'Button.tsx'), '');
+    writeFileSync(join(pkgDir, 'package.json'), `${JSON.stringify({ name: 'pkg-solid' }, null, 2)}\n`);
+
+    const section = { outDir: 'packages/solid/lib', packageJson: 'packages/solid/package.json' };
+    const result = generateExportsMap('solid', section, config, tmpDir);
+    const pkg = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf-8'));
+
+    expect(result.missing).toEqual([]);
+    expect(pkg.exports['./Button'].solid).toBe('./lib/input/Button.tsx');
+  });
+
+  it('flags sideEffects: false so callers can warn before bundlers strip element registrations', () => {
+    const { section } = scaffold('vue', '.vue');
+    const pkgPath = join(tmpDir, 'packages', 'vue', 'package.json');
+    writeFileSync(pkgPath, `${JSON.stringify({ name: 'pkg-vue', sideEffects: false }, null, 2)}\n`);
+
+    const result = generateExportsMap('vue', section, config, tmpDir);
+    expect(result.sideEffectsFalse).toBe(true);
+  });
+
+  it('omits missing barrel entries when barrels: false is configured', () => {
+    const { section, read } = scaffold('solid', '.tsx');
+    rmSync(join(tmpDir, 'packages', 'solid', 'src', 'index.ts'));
+    rmSync(join(tmpDir, 'packages', 'solid', 'src', 'input', 'index.ts'));
+
+    const result = generateExportsMap('solid', { ...section, barrels: false }, config, tmpDir);
+    expect(result.missing).toEqual([]);
+    expect(Object.keys(read().exports).sort()).toEqual(['./Button', './Input']);
+  });
+});
+
+describe('generateExportsMap — challenger edge cases', () => {
+  it('preserves user-owned PascalCase subpaths outside tier dirs and skips main/module/types when root barrel is absent', () => {
+    const { section, read } = scaffold('react', '.ts');
+    rmSync(join(tmpDir, 'packages', 'react', 'src', 'index.ts'));
+    rmSync(join(tmpDir, 'packages', 'react', 'src', 'input', 'index.ts'));
+    const pkgPath = join(tmpDir, 'packages', 'react', 'package.json');
+    writeFileSync(
+      pkgPath,
+      `${JSON.stringify({
+        name: 'pkg-react',
+        exports: {
+          './ThemeProvider': { types: './dist/ThemeProvider.d.ts', default: './dist/ThemeProvider.js' },
+          './RemovedComp': { types: './dist/input/RemovedComp.d.ts', default: './dist/input/RemovedComp.js' },
+        },
+      }, null, 2)}\n`,
+    );
+
+    generateExportsMap('react', { ...section, barrels: false }, config, tmpDir);
+    const pkg = read();
+    expect(pkg.exports['./ThemeProvider']).toBeDefined();
+    expect(pkg.exports['./RemovedComp']).toBeUndefined();
+    expect(pkg.main).toBeUndefined();
+  });
+
+  it('throws when outDir sits outside the package directory', () => {
+    const { section } = scaffold('react', '.ts');
+    expect(() => generateExportsMap('react', { ...section, outDir: 'outside/src' }, config, tmpDir))
+      .toThrow(/must sit inside the package directory/);
+  });
+});

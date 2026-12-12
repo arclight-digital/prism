@@ -7,59 +7,143 @@
  * Templates are derived from the Lit render() method, stripped of bindings and slots.
  */
 
-import { writeFileSync, mkdirSync, readFileSync, existsSync } from 'node:fs';
+import { writeFileSync, mkdirSync, readFileSync, existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { HEADER_HTML as HEADER, isPrismGenerated, removeGenerated } from './header.js';
+import { HEADER_HTML as HEADER, claimOutput, removeGenerated } from './header.js';
 import { loadTokenMap, readHostProperties, readPageDefaults, resolveTokens } from '../resolve-tokens.js';
 import {
   compareSpecificity, elementOf, matchesSelector, parseSelector, specificity, splitSelectorList,
 } from '../selector-match.js';
 import { shadowToLight } from '../css-transform.js';
 
+/** Memoize baseCSS token maps and page defaults by `(path, mtimeMs)` per run. */
+const tokenMapCache = new Map();
+const pageDefaultsCache = new Map();
+
+function cachedTokenMap(cssPath) {
+  if (!cssPath || !existsSync(cssPath)) return new Map();
+  const mtime = statSync(cssPath).mtimeMs;
+  const hit = tokenMapCache.get(cssPath);
+  if (hit && hit.mtime === mtime) return hit.value;
+  const value = loadTokenMap(cssPath);
+  tokenMapCache.set(cssPath, { mtime, value });
+  return value;
+}
+
+function cachedPageDefaults(cssPath) {
+  if (!cssPath || !existsSync(cssPath)) return new Map();
+  const mtime = statSync(cssPath).mtimeMs;
+  const hit = pageDefaultsCache.get(cssPath);
+  if (hit && hit.mtime === mtime) return hit.value;
+  const value = readPageDefaults(readFileSync(cssPath, 'utf-8'));
+  pageDefaultsCache.set(cssPath, { mtime, value });
+  return value;
+}
+
+/** Strip `<prefix>-` from a tag safely without dynamic RegExp pitfalls. */
+function tagBase(tag, prefix) {
+  const lead = `${prefix}-`;
+  return tag.startsWith(lead) ? tag.slice(lead.length) : tag;
+}
+
 /**
- * Parse CSS text into an array of rule objects.
- * Handles nested @-rules (media queries, keyframes) by extracting inner rules.
+ * Parse CSS text into an array of rule objects using a brace-balanced walker.
+ * Preserves `@keyframes` verbatim (so inline `<style>` keeps animations),
+ * keeps `@media` / `@supports` / `@container` wrappers attached to their inner
+ * rules, and transparently unwraps `@layer` blocks.
  * @param {string} css
- * @returns {Array<{ selector: string, declarations: string }>}
+ * @returns {Array<{ selector?: string, declarations?: string, media?: string, rawAtRule?: string }>}
  */
 function parseCSSRules(css) {
   const rules = [];
   const cleaned = css.replace(/\/\*[\s\S]*?\*\//g, '');
 
-  // First extract @media rules
-  const mediaPattern = /(@media[^{]+)\{([\s\S]*?\})\s*\}/g;
-  let mediaMatch;
-  const mediaRanges = [];
-  while ((mediaMatch = mediaPattern.exec(cleaned)) !== null) {
-    mediaRanges.push({ start: mediaMatch.index, end: mediaMatch.index + mediaMatch[0].length });
-    const mediaSelector = mediaMatch[1].trim();
-    const innerCSS = mediaMatch[2];
-    const innerPattern = /([^{}]+)\{([^{}]*)\}/g;
-    let innerMatch;
-    while ((innerMatch = innerPattern.exec(innerCSS)) !== null) {
-      const selector = innerMatch[1].trim();
-      const declarations = innerMatch[2].trim();
-      if (selector && declarations) {
-        rules.push({ selector, declarations, media: mediaSelector });
+  const walk = (input, media = null) => {
+    let i = 0;
+    while (i < input.length) {
+      while (i < input.length && /\s/.test(input[i])) i++;
+      if (i >= input.length) break;
+
+      const start = i;
+      let braceIdx = -1;
+      let semiIdx = -1;
+      while (i < input.length) {
+        const ch = input[i];
+        if (ch === '"' || ch === "'") {
+          const q = ch;
+          i++;
+          while (i < input.length && input[i] !== q) { if (input[i] === '\\') i++; i++; }
+          i++;
+          continue;
+        }
+        if (ch === ';') { semiIdx = i; i++; break; }
+        if (ch === '{') { braceIdx = i; i++; break; }
+        i++;
+      }
+      if (semiIdx !== -1 || braceIdx === -1) continue;
+
+      let depth = 1;
+      const bodyStart = i;
+      while (i < input.length && depth > 0) {
+        const ch = input[i];
+        if (ch === '"' || ch === "'") {
+          const q = ch;
+          i++;
+          while (i < input.length && input[i] !== q) { if (input[i] === '\\') i++; i++; }
+          i++;
+          continue;
+        }
+        if (ch === '{') depth++;
+        else if (ch === '}') depth--;
+        i++;
+      }
+
+      const prelude = input.slice(start, braceIdx).trim();
+      const body = input.slice(bodyStart, i - 1).trim();
+      if (!prelude || !body) continue;
+
+      if (prelude.startsWith('@')) {
+        const atName = prelude.slice(1).split(/[\s(]/)[0].toLowerCase();
+        if (atName === 'keyframes' || atName === '-webkit-keyframes') {
+          rules.push({ rawAtRule: `${prelude} { ${body.replace(/\s+/g, ' ')} }` });
+        } else if (atName === 'layer') {
+          walk(body, media);
+        } else if (atName === 'media' || atName === 'supports' || atName === 'container') {
+          walk(body, [...media, prelude]);
+        }
+      } else {
+        rules.push(media.length > 0 ? { selector: prelude, declarations: body, media } : { selector: prelude, declarations: body });
       }
     }
-  }
+  };
 
-  // Then extract top-level rules (not inside @media)
-  const rulePattern = /([^{}@]+)\{([^{}]*)\}/g;
-  let match;
-  while ((match = rulePattern.exec(cleaned)) !== null) {
-    // Skip if inside a @media range
-    const inMedia = mediaRanges.some(r => match.index >= r.start && match.index < r.end);
-    if (inMedia) continue;
+  walk(cleaned, []);
+  return rules;
+}
 
-    const selector = match[1].trim();
-    const declarations = match[2].trim();
-    if (selector && declarations && !selector.startsWith('@')) {
-      rules.push({ selector, declarations });
+/** Split CSS declarations at top-level `;` (ignoring `;` inside `(...)` or quotes). */
+function splitDeclarations(declarationStr) {
+  const parts = [];
+  let depth = 0;
+  let quote = null;
+  let start = 0;
+  for (let i = 0; i < declarationStr.length; i++) {
+    const ch = declarationStr[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(') depth++;
+    else if (ch === ')' && depth > 0) depth--;
+    else if (ch === ';' && depth === 0) {
+      parts.push(declarationStr.slice(start, i));
+      start = i + 1;
     }
   }
-  return rules;
+  parts.push(declarationStr.slice(start));
+  return parts.map((d) => d.trim()).filter(Boolean);
 }
 
 /**
@@ -67,8 +151,7 @@ function parseCSSRules(css) {
  */
 function parseDeclarations(declarationStr) {
   const props = new Map();
-  const decls = declarationStr.split(';').map((d) => d.trim()).filter(Boolean);
-  for (const decl of decls) {
+  for (const decl of splitDeclarations(declarationStr)) {
     const colonIdx = decl.indexOf(':');
     if (colonIdx === -1) continue;
     const prop = decl.slice(0, colonIdx).trim();
@@ -201,12 +284,29 @@ function stripExpressions(template, defaults = {}, label = '') {
 
   while (i < template.length) {
     if (template[i] === '$' && template[i + 1] === '{') {
-      // Extract the expression by tracking brace depth.
+      // Extract the expression by tracking brace depth (skipping strings).
       let depth = 1;
       let j = i + 2;
       while (j < template.length && depth > 0) {
-        if (template[j] === '{') depth++;
-        else if (template[j] === '}') depth--;
+        const ch = template[j];
+        if (ch === '/' && template[j + 1] === '/') {
+          const nl = template.indexOf('\n', j);
+          j = nl === -1 ? template.length : nl + 1;
+          continue;
+        }
+        if (ch === '/' && template[j + 1] === '*') {
+          const close = template.indexOf('*/', j + 2);
+          j = close === -1 ? template.length : close + 2;
+          continue;
+        }
+        if (ch === '"' || ch === "'" || ch === '`') {
+          j++;
+          while (j < template.length && template[j] !== ch) { if (template[j] === '\\') j++; j++; }
+          j++;
+          continue;
+        }
+        if (ch === '{') depth++;
+        else if (ch === '}') depth--;
         j++;
       }
       const expr = template.slice(i + 2, j - 1).trim();
@@ -220,7 +320,8 @@ function stripExpressions(template, defaults = {}, label = '') {
         const litBindingMatch = beforeExpr.match(/\s+([.?@][\w-]+)=$/);
         const tagContent = beforeExpr.slice(lastTagOpen);
         const doubleQuotes = (tagContent.match(/"/g) || []).length;
-        const insideQuotes = doubleQuotes % 2 === 1;
+        const singleQuotes = (tagContent.match(/'/g) || []).length;
+        const insideQuotes = doubleQuotes % 2 === 1 || singleQuotes % 2 === 1;
         const unquotedAttrMatch = !insideQuotes && beforeExpr.match(/\s+([\w-]+)=$/);
 
         if (litBindingMatch) {
@@ -310,46 +411,36 @@ function stripExpressions(template, defaults = {}, label = '') {
 function stripLitBindings(html) {
   let result = html;
 
-  // Remove @event="..." or @event=value attributes
-  result = result.replace(/\s+@[\w-]+="[^"]*"/g, '');
-  result = result.replace(/\s+@[\w-]+=\S+/g, '');
-  // Remove .prop="..." or .prop=value attributes
-  result = result.replace(/\s+\.[\w-]+="[^"]*"/g, '');
-  result = result.replace(/\s+\.[\w-]+=\S+/g, '');
-  // Remove ?attr="..." or ?attr=value attributes
-  result = result.replace(/\s+\?[\w-]+="[^"]*"/g, '');
-  result = result.replace(/\s+\?[\w-]+=\S+/g, '');
-  // Remove part="..." attributes
-  result = result.replace(/\s+part="[^"]*"/g, '');
+  // Remove @event, .prop, ?attr bindings (double-quoted, single-quoted, or unquoted without eating `>`).
+  result = result.replace(/\s+[@.?][\w-]+=(?:"[^"]*"|'[^']*'|[^\s>/"'=]+)/g, '');
+  // Remove part="..." / part='...' attributes
+  result = result.replace(/\s+part=(?:"[^"]*"|'[^']*')/g, '');
 
   return result;
 }
 
 /**
  * Replace <slot> elements with placeholder content.
- * - <slot></slot> or <slot>...</slot> → component label text
- * - <slot name="x"></slot> → keep default content or use placeholder
+ * - <slot></slot> or <slot>...</slot> → component label text (or unwrapped fallback elements)
+ * - <slot name="x"></slot> → keep default content or drop
  */
 function replaceSlots(html, label) {
-  // Named slots with plain-text fallback: <slot name="x">default</slot> → keep it
+  // Named slots (single or double quotes, with optional extra attributes) with
+  // plain-text fallback: <slot name="x">default</slot> → keep it
   let result = html.replace(
-    /<slot\s+name="[^"]*">([^<]+)<\/slot>/g,
-    (_, content) => content.trim() || label
+    /<slot\b[^>]*\bname=(["'])[^"']*\1[^>]*>([^<]+)<\/slot>/g,
+    (_, _q, content) => content.trim() || label
   );
-  // Named slots with element/mixed fallback (e.g. <slot name="icon"><arc-icon…>)
-  // → drop entirely. The fallback is typically an internal or custom element
-  // that can't render in a static example, so leaving it leaks shadow internals.
-  result = result.replace(/<slot\s+name="[^"]*">[\s\S]*?<\/slot>/g, '');
-  // Named slots without content: <slot name="x"></slot> → remove (empty)
-  result = result.replace(/<slot\s+name="[^"]*"\s*><\/slot>/g, '');
+  // Named slots with element/mixed fallback → drop entirely.
+  result = result.replace(/<slot\b[^>]*\bname=(["'])[^"']*\1[^>]*>[\s\S]*?<\/slot>/g, '');
   // Self-closing named slots
-  result = result.replace(/<slot\s+name="[^"]*"\s*\/>/g, '');
-  // Default slot with content: <slot>text</slot>
-  result = result.replace(/<slot>([^<]+)<\/slot>/g, (_, content) => content.trim() || label);
-  // Empty default slot: <slot></slot>
-  result = result.replace(/<slot\s*><\/slot>/g, label);
-  // Self-closing: <slot/>
-  result = result.replace(/<slot\s*\/>/g, label);
+  result = result.replace(/<slot\b[^>]*\bname=(["'])[^"']*\1[^>]*\/>/g, '');
+  // Default slot (with optional attributes like class="...") and plain-text content
+  result = result.replace(/<slot\b[^>]*>([^<]+)<\/slot>/g, (_, content) => content.trim() || label);
+  // Default slot with element/mixed fallback: unwrap fallback markup
+  result = result.replace(/<slot\b[^>]*>([\s\S]*?)<\/slot>/g, (_, inner) => inner.trim() || label);
+  // Self-closing default slot: <slot/>
+  result = result.replace(/<slot\b[^>]*\/>/g, label);
 
   return result;
 }
@@ -483,19 +574,15 @@ function formatSnippet(innerHTML, wrapTag, wrapAttrs) {
 function generateHTMLExternal(meta, config, root) {
   const prefix = config.prefix;
   const outDir = join(root, config.outDir);
-  const fileName = meta.tag.replace(new RegExp('^' + prefix + '-'), '') + '.html';
+  const fileName = `${tagBase(meta.tag, prefix)}.html`;
   const outPath = join(outDir, fileName);
 
-  if (existsSync(outPath)) {
-    const existing = readFileSync(outPath, 'utf-8');
-    if (!isPrismGenerated(existing)) {
-      return { path: outPath, written: false };
-    }
-  }
+  const claim = claimOutput(outPath);
+  if (!claim.ours) return { path: outPath, written: false };
 
   mkdirSync(outDir, { recursive: true });
 
-  const cssFileName = meta.tag.replace(new RegExp('^' + prefix + '-'), '') + '.css';
+  const cssFileName = `${tagBase(meta.tag, prefix)}.css`;
   const innerHTML = templateToHTML(meta);
   const tag = hostTag(meta);
   const snippet = formatSnippet(innerHTML, tag, `class="${meta.tag}"`);
@@ -515,7 +602,7 @@ function generateHTMLExternal(meta, config, root) {
   ];
 
   writeFileSync(outPath, lines.join('\n'));
-  return { path: outPath, written: true };
+  return { path: outPath, written: true, priorVersion: claim.priorVersion };
 }
 
 /* ── Inline HTML generation ──────────────────────────────────── */
@@ -547,22 +634,7 @@ const markSlotted = (css) => css.replaceAll('::slotted(', SLOTTED_MARK);
  * that isn't itself important.
  */
 function important(declarations) {
-  const parts = [];
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < declarations.length; i++) {
-    const ch = declarations[i];
-    if (ch === '(') depth++;
-    else if (ch === ')') depth--;
-    else if (ch === ';' && depth === 0) {
-      parts.push(declarations.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(declarations.slice(start));
-  return parts
-    .map((d) => d.trim())
-    .filter(Boolean)
+  return splitDeclarations(declarations)
     .map((d) => (/!important$/i.test(d) ? d : `${d} !important`))
     .join('; ') + ';';
 }
@@ -586,25 +658,35 @@ function important(declarations) {
 function classifyRules(rules, hostClass) {
   const inline = [];
   const deferred = [];
-  const host = `.${hostClass}`;
+  const hostRe = new RegExp(`^\\.${escapeRegExp(hostClass)}(?![\\w-])`);
 
   rules.forEach((rule, order) => {
-    if (!rule.selector.startsWith(host)) return;
-    // Slotted content is the page's, and an example has placeholder text in its
-    // place. There is nothing for these to style, inline or in <style>, and
-    // their light-DOM form (`.tag *`) would match the component's own elements.
-    const selectors = splitSelectorList(rule.selector)
-      .filter((sel) => sel.startsWith(host) && !sel.includes(SLOTTED_MARK));
+    if (rule.rawAtRule) {
+      deferred.push(`  ${rule.rawAtRule}`);
+      return;
+    }
+    // Split selector list BEFORE host filtering so `:host-context(.dark), :host`
+    // retains the `.arc-card` branch, and check an exact class boundary so
+    // `.arc-card-header` does not match `.arc-card`.
+    const allSelectors = splitSelectorList(rule.selector);
+    const selectors = allSelectors
+      .filter((sel) => hostRe.test(sel) && !sel.includes(SLOTTED_MARK));
     if (selectors.length === 0) return;
-    const whole = selectors.length === splitSelectorList(rule.selector).length;
-    if (rule.media) {
+    const whole = selectors.length === allSelectors.length;
+    if (rule.media?.length) {
       const selectorText = whole ? rule.selector : selectors.join(',\n    ');
-      deferred.push(`  ${rule.media} {\n    ${selectorText} { ${important(rule.declarations)} }\n  }`);
+      let block = `${selectorText} { ${important(rule.declarations)} }`;
+      for (let m = rule.media.length - 1; m >= 0; m--) {
+        const pad = '  '.repeat(m + 1);
+        const innerPad = '  '.repeat(m + 2);
+        block = `${pad}${rule.media[m]} {\n${innerPad}${block.trimStart()}\n${pad}}`;
+      }
+      deferred.push(block);
       return;
     }
     const dynamic = [];
     for (const sel of selectors) {
-      const parsed = parseSelector(sel);
+      const parsed = parseSelector(sel, hostClass);
       if (parsed.kind === 'dynamic') dynamic.push(sel);
       else if (parsed.kind === 'static') {
         inline.push({ parsed, spec: specificity(parsed), order, declarations: rule.declarations });
@@ -685,7 +767,7 @@ function applyInlineStyles(html, rules, hostClass, hostTagName) {
       return '';
     });
     const merged = [style, ...own].filter(Boolean).join('; ');
-    const styleAttr = merged ? ` style="${merged}"` : '';
+    const styleAttr = merged ? ` style="${merged.replace(/"/g, '&quot;')}"` : '';
     const keepClass = [...el.classes].some(referenced);
 
     if (/\sclass="[^"]*"/.test(rest)) {
@@ -706,35 +788,20 @@ function applyInlineStyles(html, rules, hostClass, hostTagName) {
 function generateHTMLInline(meta, config, root) {
   const prefix = config.prefix;
   const outDir = join(root, config.outDir);
-  const fileName = meta.tag.replace(new RegExp('^' + prefix + '-'), '') + '.inline.html';
+  const fileName = `${tagBase(meta.tag, prefix)}.inline.html`;
   const outPath = join(outDir, fileName);
 
-  if (existsSync(outPath)) {
-    const existing = readFileSync(outPath, 'utf-8');
-    if (!isPrismGenerated(existing)) {
-      return { path: outPath, written: false };
-    }
-  }
+  const claim = claimOutput(outPath);
+  if (!claim.ours) return { path: outPath, written: false };
 
   mkdirSync(outDir, { recursive: true });
 
-  // Convert shadow→light CSS then resolve all tokens to literal values.
-  //
-  // A property the component sets on its own host is resolvable too, but only
-  // where no token has the name: the tokens are what the page supplies, and a
-  // component's :host copy of one exists to receive a page override, not to
-  // replace the value. The class's assembled styles are read when
-  // `config.runtime` supplied them, since a :host rule in an imported module is
-  // in no file the source reader sees.
-  //
-  // With `config.runtime`, the class's own stylesheet is the rule source as well:
-  // a component styled partly by an imported module (arc-ui's card takes its
-  // surface from `cardHoverStyles`) has those rules in no file prism reads.
-  let componentCSS = shadowToLight(markSlotted(meta.runtimeStyles ?? meta.css), meta.tag);
+  const rawStyles = meta.runtimeStyles ?? meta.css;
+  let componentCSS = shadowToLight(markSlotted(rawStyles), meta.tag);
   const baseCSSPath = config.baseCSS ? join(root, config.baseCSS) : null;
-  const tokenMap = baseCSSPath && existsSync(baseCSSPath) ? loadTokenMap(baseCSSPath) : new Map();
+  const tokenMap = cachedTokenMap(baseCSSPath);
   const resolveMap = new Map(tokenMap);
-  for (const [name, value] of meta.runtimeStyles ? readHostProperties(meta.runtimeStyles) : []) {
+  for (const [name, value] of rawStyles ? readHostProperties(rawStyles) : []) {
     if (!resolveMap.has(name)) resolveMap.set(name, value);
   }
   if (resolveMap.size > 0) componentCSS = resolveTokens(componentCSS, resolveMap);
@@ -752,10 +819,8 @@ function generateHTMLInline(meta, config, root) {
   // on, so what the component sets itself still wins.
   const pageCSSPath = config.pageCSS ? join(root, config.pageCSS) : baseCSSPath;
   const hostDeclarations = new Map();
-  if (pageCSSPath && existsSync(pageCSSPath)) {
-    for (const [name, value] of readPageDefaults(readFileSync(pageCSSPath, 'utf-8'))) {
-      hostDeclarations.set(name, resolveMap.size > 0 ? resolveTokens(value, resolveMap) : value);
-    }
+  for (const [name, value] of cachedPageDefaults(pageCSSPath)) {
+    hostDeclarations.set(name, resolveMap.size > 0 ? resolveTokens(value, resolveMap) : value);
   }
   for (const [name, value] of parseDeclarations(componentHostStyle)) {
     // A component's `:host` copy of a token is there to take a page override,
@@ -767,7 +832,7 @@ function generateHTMLInline(meta, config, root) {
   const hostStyle = [...hostDeclarations].map(([name, value]) => `${name}: ${value}`).join('; ');
   const hostAttrs = [];
   hostAttrs.push(`class="${meta.tag}"`);
-  if (hostStyle) hostAttrs.push(`style="${hostStyle}"`);
+  if (hostStyle) hostAttrs.push(`style="${hostStyle.replace(/"/g, '&quot;')}"`);
 
   const snippet = formatSnippet(styledInner, tag, hostAttrs.join(' '));
 
@@ -784,7 +849,7 @@ function generateHTMLInline(meta, config, root) {
   lines.push('');
 
   writeFileSync(outPath, lines.join('\n'));
-  return { path: outPath, written: true };
+  return { path: outPath, written: true, priorVersion: claim.priorVersion };
 }
 
 
@@ -805,7 +870,7 @@ export function generateHTML(meta, config, root, { prune = false } = {}) {
   // just as stale as the external one.
   if (meta.interactivity === 'interactive') {
     const outDir = join(root, config.outDir);
-    const base = meta.tag.replace(new RegExp('^' + config.prefix + '-'), '');
+    const base = tagBase(meta.tag, config.prefix);
     const checked = [
       join(outDir, base + '.html'),
       join(outDir, base + '.inline.html'),

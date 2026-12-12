@@ -195,12 +195,15 @@ describe('the emitted Angular accessor', () => {
     expect(out).toContain('export class Input implements ControlValueAccessor {');
   });
 
-  it('listens in the constructor, because host metadata already has that event', () => {
+  it('unifies two-way output and CVA notification in host metadata without constructor leaks', () => {
     const out = generate(parse('arc-input', 'ArcInput', textField));
-    // The decorator maps (arc-change) to the component's own @Output, and a host
-    // object cannot carry two handlers for one event.
     expect(out).toContain("'(arc-change)': '_onArcChange($event)',");
-    expect(out).toContain("this._el.addEventListener('arc-change', () => {");
+    expect(out).toContain("'(focusout)': '_onTouchedFn()',");
+    expect(out).not.toContain('addEventListener');
+    const handler = out.slice(out.indexOf('_onArcChange('));
+    expect(handler).toContain('this.valueChange.emit(detail.value as string);');
+    expect(handler).toContain('this._onChangeFn(this._el.value);');
+    expect(handler).toContain('this._onTouchedFn();');
   });
 
   it('reads the element rather than the event detail', () => {
@@ -227,9 +230,10 @@ describe('the emitted Angular accessor', () => {
       cfg({ formValue: { 'arc-range-slider': ['low', 'high'] } })
     );
     expect(out).toContain('writeValue(value: { low: number; high: number } | null | undefined): void {');
-    expect(out).toContain('const next = value ?? { low: 0, high: 0 };');
-    expect(out).toContain('this._el.low = next.low;');
-    expect(out).toContain('this._el.high = next.high;');
+    // Reset honors each part's declared default (`high = 100`), not `0`.
+    expect(out).toContain('const next = value ?? { low: 0, high: 100 };');
+    expect(out).toContain('this._el.low = next.low ?? 0;');
+    expect(out).toContain('this._el.high = next.high ?? 100;');
     expect(out).toContain('this._onChangeFn({ low: this._el.low, high: this._el.high });');
   });
 

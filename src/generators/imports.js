@@ -9,9 +9,14 @@
  *   optionally `wcPackage`)
  * @returns {string} e.g. '@arclux/arc-ui/top-bar'
  */
-export function registerImport(meta, config) {
-  const wcPackage = config.wcPackage || `@${config.prefix}/${config.prefix}-ui`;
+export function registerImport(meta, config = {}) {
+  const prefix = config.prefix || 'arc';
+  const wcPackage = config.wcPackage || `@${prefix}/${prefix}-ui`;
+  const prefixWithDash = `${prefix}-`;
+  const subpath = meta.tag.startsWith(prefixWithDash)
+    ? meta.tag.slice(prefixWithDash.length)
+    : meta.tag;
   // Per-component register subpath — registers only this element (the define is
   // guarded) and exports the element class.
-  return `${wcPackage}/${meta.tag.slice(config.prefix.length + 1)}`;
+  return `${wcPackage}/${subpath}`;
 }

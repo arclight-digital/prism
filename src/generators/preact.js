@@ -12,28 +12,18 @@
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { HEADER, claimOutput } from './header.js';
-import { tsType, passthroughMembers, projectsChildren } from './types.js';
+import { tsType, customEventType, passthroughMembers, projectsChildren } from './types.js';
+import { handlerName } from './bindings.js';
 import { localNames } from './identifiers.js';
-import { needsHandle, methodPhrase } from './handles.js';
+import { needsHandle, methodPhrase, elementClassIdent } from './handles.js';
 import { registerImport } from './imports.js';
 
 /**
- * Convert a custom event name to a handler prop name.
- * 'arc-change' → 'onArcChange'
- */
-function eventToHandlerName(eventName) {
-  return 'on' + eventName
-    .split('-')
-    .map((s) => s[0].toUpperCase() + s.slice(1))
-    .join('');
-}
-
-/**
  * Generate a Preact component .tsx file.
- * @param {import('./parser.js').ComponentMeta} meta
+ * @param {import('../parser.js').ComponentMeta} meta
  * @param {object} config - preact config section
  * @param {string} root - project root
- * @returns {{ path: string, written: boolean }}
+ * @returns {{ path: string, written: boolean, priorVersion?: string|null }}
  */
 export function generatePreact(meta, config, root) {
   const outDir = join(root, config.outDir, meta.tier);
@@ -48,106 +38,154 @@ export function generatePreact(meta, config, root) {
   const lines = [HEADER, ''];
 
   const hasEvents = meta.events.length > 0;
-  // A function component drops `ref` before it reaches props, so the element is
-  // unreachable from a consumer's ref unless the component is wrapped. That is
-  // what `forwardRef` is for, and `preact/compat` ships with preact itself.
-  const handle = needsHandle(meta, 'preact');
-  const usesRef = hasEvents || handle;
+  // Preact's `setProperty` intercepts EVERY prop starting with `on` (`onLabel`,
+  // `online`, `once`) as a DOM event listener and crashes with `TypeError` on
+  // string/boolean values. Destructure them out of `rest` and set directly on
+  // `ref.current` inside `useLayoutEffect`.
+  const onProps = meta.props.filter((p) => /^on/i.test(p.name));
+  const hasOnProps = onProps.length > 0;
+  const handle = needsHandle(meta, 'preact', config);
+  const usesRef = hasEvents || handle || hasOnProps;
   const register = registerImport(meta, config);
+  const takesChildren = projectsChildren(meta);
+  const hasChildrenProp = meta.props.some((p) => p.name === 'children');
+  const emitChildrenMember = takesChildren && !hasChildrenProp;
 
-  lines.push(handle ? `import { h } from 'preact';` : `import { h, type FunctionComponent } from 'preact';`);
-  if (handle) lines.push(`import { forwardRef } from 'preact/compat';`);
-  // Preact lowercases `on*` handler names, so hyphenated custom events like
-  // `arc-click` can't be bound as JSX props — attach them via addEventListener
-  // in a layout effect against a ref instead.
-  const hooks = [
-    ...(handle ? ['useImperativeHandle'] : []),
-    ...(hasEvents ? ['useLayoutEffect'] : []),
-    ...(usesRef ? ['useRef'] : []),
+  // Alias framework imports only when they collide with the component name.
+  const alias = (name) => (name === meta.pascalName ? `Preact${name}` : name);
+  const hIdent = alias('h');
+  const fcIdent = alias('FunctionComponent');
+  const ccIdent = alias('ComponentChildren');
+  const forwardRefIdent = alias('forwardRef');
+  const useImperativeIdent = alias('useImperativeHandle');
+  const useLayoutIdent = alias('useLayoutEffect');
+  const useRefIdent = alias('useRef');
+
+  const preactImports = [
+    hIdent === 'h' ? 'h' : `h as ${hIdent}`,
+    ...(!handle ? [fcIdent === 'FunctionComponent' ? 'type FunctionComponent' : `type FunctionComponent as ${fcIdent}`] : []),
+    ...(emitChildrenMember ? [ccIdent === 'ComponentChildren' ? 'type ComponentChildren' : `type ComponentChildren as ${ccIdent}`] : []),
   ];
+  const hooks = [
+    ...(handle ? [useImperativeIdent === 'useImperativeHandle' ? 'useImperativeHandle' : `useImperativeHandle as ${useImperativeIdent}`] : []),
+    ...(hasEvents || hasOnProps ? [useLayoutIdent === 'useLayoutEffect' ? 'useLayoutEffect' : `useLayoutEffect as ${useLayoutIdent}`] : []),
+    ...(usesRef ? [useRefIdent === 'useRef' ? 'useRef' : `useRef as ${useRefIdent}`] : []),
+  ];
+  const reservedImports = new Set([
+    hIdent, fcIdent, ccIdent, forwardRefIdent, useImperativeIdent, useLayoutIdent, useRefIdent,
+  ]);
+  const clsIdent = elementClassIdent(meta, reservedImports);
+
+  lines.push(`import { ${preactImports.join(', ')} } from 'preact';`);
+  if (handle) {
+    lines.push(
+      forwardRefIdent === 'forwardRef'
+        ? `import { forwardRef } from 'preact/compat';`
+        : `import { forwardRef as ${forwardRefIdent} } from 'preact/compat';`
+    );
+  }
+  // Preact's `useLayoutEffect` runs synchronously in commit (never missing
+  // early `firstUpdated()` / imperative-method events) and is a silent no-op
+  // in Preact SSR (`!options.__s`).
   if (hooks.length > 0) {
     lines.push(`import { ${hooks.join(', ')} } from 'preact/hooks';`);
   }
   lines.push(`import '${register}';`);
-  if (handle) lines.push(`import type { ${meta.className} } from '${register}';`);
+  if (handle) {
+    lines.push(
+      clsIdent === meta.className
+        ? `import type { ${meta.className} } from '${register}';`
+        : `import type { ${meta.className} as ${clsIdent} } from '${register}';`
+    );
+  }
   lines.push('');
+
+  // Deduplicate event handler names against component props and internal locals.
+  const usedHandlers = new Set([
+    ...meta.props.map((p) => p.name),
+    'children', 'rest', 'ref', 'forwarded', 'handlersRef',
+  ]);
+  const eventHandlers = meta.events.map((event) => ({
+    event,
+    handler: handlerName(event, usedHandlers),
+    eventType: customEventType(meta, event),
+  }));
 
   // Props interface
   lines.push(`export interface ${meta.pascalName}Props {`);
   for (const prop of meta.props) {
     lines.push(`  ${prop.name}?: ${tsType(prop)};`);
   }
-  for (const event of meta.events) {
-    lines.push(`  ${eventToHandlerName(event)}?: (e: CustomEvent) => void;`);
+  for (const { handler, eventType } of eventHandlers) {
+    lines.push(`  ${handler}?: (e: ${eventType}) => void;`);
   }
-  // Any declared slot, named or default — children reach the element either
-  // way (an undestructured `children` rides `...rest` into `h()`'s props), so
-  // the point is to stop the interface denying a member the component accepts.
-  const takesChildren = projectsChildren(meta);
-  if (takesChildren) lines.push('  children?: preact.ComponentChildren;');
-  lines.push(...passthroughMembers(meta.props, '  '));
+  if (emitChildrenMember) lines.push(`  children?: ${ccIdent};`);
+  lines.push(...passthroughMembers(meta.props, '  ', [], { styleType: 'string | Record<string, string | number>' }));
   lines.push('}');
   lines.push('');
 
-  // Component. A prop named after a reserved word can't be a binding name, so
-  // it is renamed on the way in (`for: forProp`) — the JSX attribute below
-  // still carries the real name.
-  const locals = localNames(meta.props);
-  const destructured = meta.props.map((p) => (
-    locals.get(p.name) === p.name ? p.name : `${p.name}: ${locals.get(p.name)}`
-  ));
-  for (const event of meta.events) destructured.push(eventToHandlerName(event));
+  // Only destructure event handlers, `on*` props (which Preact would crash on
+  // as listeners), and children — NEVER ordinary component props (so omitted
+  // props are never written as `undefined` / `''`, preserving element defaults).
+  const onPropLocals = localNames(onProps);
+  const destructured = [
+    ...onProps.map((p) => (onPropLocals.get(p.name) === p.name ? p.name : `${p.name}: ${onPropLocals.get(p.name)}`)),
+    ...eventHandlers.map((e) => e.handler),
+  ];
   if (takesChildren) destructured.push('children');
-  // `({ , ...rest })` is a syntax error. A component with no props, no events
-  // and no children destructures nothing, which only became reachable once
-  // `@slot none` let children be dropped from a propless component.
   const destructStr = destructured.length ? `${destructured.join(', ')}, ` : '';
 
-  // Object-literal keys keep the real prop name even when the local binding
-  // was renamed for a reserved word (`for: forProp` is a legal literal entry).
-  const propEntries = meta.props.map((p) => (
-    locals.get(p.name) === p.name ? p.name : `${p.name}: ${locals.get(p.name)}`
-  ));
-
-  const propsObj = [...(usesRef ? ['ref'] : []), ...propEntries, '...rest'].join(', ');
+  // Put `...rest` *before* `ref` so a consumer spreading `ref` in `...rest`
+  // cannot overwrite the internal ref that event listeners depend on.
+  const propsObj = usesRef ? '{ ...rest, ref }' : 'rest';
   const call = takesChildren
-    ? `h('${meta.tag}', { ${propsObj} }, children)`
-    : `h('${meta.tag}', { ${propsObj} })`;
+    ? `${hIdent}('${meta.tag}', ${propsObj}, children)`
+    : `${hIdent}('${meta.tag}', ${propsObj})`;
 
-  // A one-expression component for the shape that needs no hooks; anything else
-  // opens a body. `forwardRef` takes the same parameter list with the consumer's
-  // ref beside it.
   if (!usesRef) {
-    lines.push(`export const ${meta.pascalName}: FunctionComponent<${meta.pascalName}Props> = ({ ${destructStr}...rest }) =>`);
+    lines.push(`export const ${meta.pascalName}: ${fcIdent}<${meta.pascalName}Props> = ({ ${destructStr}...rest }) =>`);
     lines.push(`  ${call};`);
   } else {
     if (handle) {
-      lines.push(`/** Driven by its methods: ${methodPhrase(meta)}. A ref on it holds the element. */`);
-      lines.push(`export const ${meta.pascalName} = forwardRef<${meta.className}, ${meta.pascalName}Props>(({ ${destructStr}...rest }, forwarded) => {`);
+      const methodsNote = meta.methods?.length ? `Driven by its methods: ${methodPhrase(meta)}. ` : '';
+      lines.push(`/** ${methodsNote}A ref on it holds the element. */`);
+      lines.push(`export const ${meta.pascalName} = ${forwardRefIdent}<${clsIdent}, ${meta.pascalName}Props>(({ ${destructStr}...rest }, forwarded) => {`);
     } else {
-      lines.push(`export const ${meta.pascalName}: FunctionComponent<${meta.pascalName}Props> = ({ ${destructStr}...rest }) => {`);
+      lines.push(`export const ${meta.pascalName}: ${fcIdent}<${meta.pascalName}Props> = ({ ${destructStr}...rest }) => {`);
     }
-    lines.push(`  const ref = useRef<${handle ? meta.className : 'HTMLElement'}>(null);`);
+    lines.push(`  const ref = ${useRefIdent}<${handle ? clsIdent : 'HTMLElement'}>(null);`);
     if (handle) {
-      // The element is the handle, rather than a facade over it: everything the
-      // component declares stays reachable without prism restating any of it.
-      lines.push(`  useImperativeHandle(forwarded, () => ref.current as ${meta.className}, []);`);
+      lines.push(`  ${useImperativeIdent}(forwarded, () => ref.current as ${clsIdent}, []);`);
+    }
+    if (hasOnProps) {
+      const depList = onProps.map((p) => onPropLocals.get(p.name)).join(', ');
+      lines.push(`  ${useLayoutIdent}(() => {`);
+      lines.push('    const el = ref.current as unknown as Record<string, unknown> | null;');
+      lines.push('    if (!el) return;');
+      for (const p of onProps) {
+        const local = onPropLocals.get(p.name);
+        lines.push(`    if (${local} !== undefined) el.${p.name} = ${local};`);
+      }
+      lines.push(`  }, [${depList}]);`);
     }
     if (hasEvents) {
-      lines.push(`  useLayoutEffect(() => {`);
+      const refShape = eventHandlers
+        .map(({ handler, eventType }) => `${handler}?: ((e: ${eventType}) => void) | undefined`)
+        .join('; ');
+      const refInit = eventHandlers.map(({ handler }) => handler).join(', ');
+      lines.push(`  const handlersRef = ${useRefIdent}<{ ${refShape} }>({});`);
+      lines.push(`  handlersRef.current = { ${refInit} };`);
+      lines.push(`  ${useLayoutIdent}(() => {`);
       lines.push(`    const el = ref.current;`);
       lines.push(`    if (!el) return;`);
-      lines.push(`    const listeners: Array<[string, EventListener]> = [];`);
-      for (const event of meta.events) {
-        const handler = eventToHandlerName(event);
-        lines.push(`    if (${handler}) {`);
-        lines.push(`      const fn: EventListener = (e) => ${handler}(e as CustomEvent);`);
-        lines.push(`      el.addEventListener('${event}', fn);`);
-        lines.push(`      listeners.push(['${event}', fn]);`);
-        lines.push(`    }`);
+      lines.push(`    const listeners: Array<[string, EventListener]> = [`);
+      for (const { event, handler, eventType } of eventHandlers) {
+        lines.push(`      ['${event}', (e: Event) => handlersRef.current.${handler}?.(e as ${eventType})],`);
       }
+      lines.push(`    ];`);
+      lines.push(`    listeners.forEach(([name, fn]) => el.addEventListener(name, fn));`);
       lines.push(`    return () => listeners.forEach(([name, fn]) => el.removeEventListener(name, fn));`);
-      lines.push(`  }, [${meta.events.map(eventToHandlerName).join(', ')}]);`);
+      lines.push(`  }, []);`);
     }
     lines.push(`  return ${call};`);
     lines.push(handle ? `});` : `};`);

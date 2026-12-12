@@ -15,12 +15,13 @@
 
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, resolve, relative, dirname } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { parseComponent } from './parser.js';
 import { normalizeConfig, isIgnored, discoverComponents as _discoverComponents } from './config.js';
 import { generateReact } from './generators/react.js';
 import { generateVue } from './generators/vue.js';
 import { generateSvelte } from './generators/svelte.js';
-import { generateAngular } from './generators/angular.js';
+import { generateAngular, generateAngularEntryPoints } from './generators/angular.js';
 import { generateSolid } from './generators/solid.js';
 import { generatePreact } from './generators/preact.js';
 import { generateHTML } from './generators/html.js';
@@ -93,19 +94,48 @@ const diagnostics = [];
 // would be reported twice.
 const reportedDowngrades = new Set();
 
+const USAGE = `Usage:
+  prism                          Generate all (reports stale output)
+  prism --prune                  Generate all, delete stale output
+  prism --strict                 Exit 1 if anything was reported
+  prism --report-json <file>     Write findings as JSON
+  prism --watch                  Watch mode
+  prism --config <file>          Custom config file
+  prism <path/to/component.js>   Single component
+  prism --version                Print prism version
+  prism --help                   Show this help`;
+
 for (let i = 0; i < args.length; i++) {
-  if (args[i] === '--watch' || args[i] === '-w') {
+  const arg = args[i];
+  if (arg === '--help' || arg === '-h') {
+    console.log(USAGE);
+    process.exit(0);
+  } else if (arg === '--version' || arg === '-v') {
+    console.log(VERSION);
+    process.exit(0);
+  } else if (arg === '--watch' || arg === '-w') {
     watchMode = true;
-  } else if (args[i] === '--prune') {
+  } else if (arg === '--prune') {
     prune = true;
-  } else if (args[i] === '--strict') {
+  } else if (arg === '--strict') {
     strict = true;
-  } else if (args[i] === '--report-json') {
+  } else if (arg === '--report-json') {
+    if (i + 1 >= args.length || args[i + 1].startsWith('-')) {
+      console.error('Error: --report-json requires a file path');
+      process.exit(1);
+    }
     reportJsonPath = args[++i];
-  } else if (args[i] === '--config' || args[i] === '-c') {
+  } else if (arg === '--config' || arg === '-c') {
+    if (i + 1 >= args.length || args[i + 1].startsWith('-')) {
+      console.error(`Error: ${arg} requires a config file path`);
+      process.exit(1);
+    }
     configPath = args[++i];
-  } else if (args[i] && !args[i].startsWith('-')) {
-    singleFile = args[i];
+  } else if (arg.startsWith('-')) {
+    console.error(`Error: unknown option "${arg}"\n\n${USAGE}`);
+    process.exit(1);
+  } else if (arg) {
+    singleFile = arg;
   }
 }
 
@@ -133,7 +163,7 @@ async function loadConfig() {
     // import must surface its real cause instead of the generic not-found below.
     if (!existsSync(p)) continue;
     try {
-      const mod = await import(`file://${p}`);
+      const mod = await import(pathToFileURL(p).href);
       return mod.default;
     } catch (err) {
       console.error(`Error: failed to load config at ${p}:\n  ${err.message}`);
@@ -163,23 +193,34 @@ function discoverComponents(config) {
  * a prototype cycle, but a stale runtime record could still name one.
  */
 const parsedCache = new Map();
-function parseWithAncestry(filePath, config, sink, seen = new Set()) {
-  if (parsedCache.has(filePath)) return parsedCache.get(filePath);
+function parseWithAncestry(filePath, config, sink, { isAncestor = false, seen = new Set() } = {}) {
+  const cached = parsedCache.get(filePath);
+  if (cached) {
+    // When a subclass sorts alphabetically before its base class, the base was
+    // first parsed as an ancestor with diagnostics deferred in `cached.diags`.
+    // Emit those diagnostics once when the base is later processed directly.
+    if (!isAncestor && !cached.emitted) {
+      cached.emitted = true;
+      sink.push(...cached.diags);
+    }
+    return cached.meta;
+  }
 
+  const ownDiags = [];
   const runtime = runtimeProps.get(filePath);
   const meta = parseComponent(
-    readFileSync(filePath, 'utf-8'), filePath, config.prefix, config.interactivity, sink,
+    readFileSync(filePath, 'utf-8'), filePath, config.prefix, config.interactivity, ownDiags,
     { propsFrom: config.propsFrom, formAssociated: config.formAssociated, runtime }
   );
-  if (!meta) return null;
+  if (!meta) {
+    if (!isAncestor) sink.push(...ownDiags);
+    return null;
+  }
 
   const from = runtime?.classes?.get(meta.className)?.inheritsFrom;
   if (from && !seen.has(filePath)) {
     seen.add(filePath);
-    // The ancestor's own diagnostics are collected where the ancestor is
-    // processed in its own right; a throwaway sink here keeps them from being
-    // reported twice under the subclass's name.
-    const ancestor = parseWithAncestry(from.file, config, [], seen);
+    const ancestor = parseWithAncestry(from.file, config, sink, { isAncestor: true, seen });
     if (ancestor) {
       const { inherited } = inheritFrom(meta, ancestor);
       if (inherited.length > 0) {
@@ -188,8 +229,30 @@ function parseWithAncestry(filePath, config, sink, seen = new Set()) {
     }
   }
 
-  parsedCache.set(filePath, meta);
+  const entry = { meta, diags: ownDiags, emitted: !isAncestor };
+  parsedCache.set(filePath, entry);
+  if (!isAncestor) sink.push(...ownDiags);
   return meta;
+}
+
+/** Record a per-file downgrade warning when overwriting output from a newer prism. */
+function recordDowngrade(label, result, sink = diagnostics, tag = undefined) {
+  if (!result?.written || !result.priorVersion || reportedDowngrades.has(result.path)) return;
+  reportedDowngrades.add(result.path);
+  sink.push({
+    code: 'generator-downgrade',
+    message:
+      `${tag ? `${tag}: ` : ''}the ${label} output on disk was generated by prism ${result.priorVersion}, ` +
+      `and this run has rewritten it with ${VERSION}. A downgrade does not fail — it reverts, so ` +
+      'everything the newer generator emitted into this file is now gone. Check the diff before ' +
+      `committing: install ${result.priorVersion} or later if the generator is what went backwards, ` +
+      'or reset this file to its committed state if the output is what came forward.',
+    file: result.path,
+    ...(tag ? { tag } : {}),
+    framework: label,
+    priorVersion: result.priorVersion,
+    version: VERSION,
+  });
 }
 
 // ── Process a single component file ─────────────────────────
@@ -325,22 +388,7 @@ function processFile(filePath, config) {
     // generator — a downgrade, which reverts rather than errors. This run is
     // the only one that can say so: the files now carry the older stamp, so the
     // next run has nothing left to notice.
-    if (result.priorVersion && !reportedDowngrades.has(result.path)) {
-      diagnostics.push({
-        code: 'generator-downgrade',
-        message:
-          `${meta.tag}: the ${framework} wrapper on disk was generated by prism ${result.priorVersion}, ` +
-          `and this run has rewritten it with ${VERSION}. A downgrade does not fail — it reverts, so ` +
-          'everything the newer generator emitted into this file is now gone. Check the diff before ' +
-          `committing: install ${result.priorVersion} or later if the generator is what went backwards, ` +
-          'or reset this file to its committed state if the output is what came forward.',
-        file: result.path,
-        tag: meta.tag,
-        framework,
-        priorVersion: result.priorVersion,
-        version: VERSION,
-      });
-    }
+    recordDowngrade(`${framework} wrapper`, result, diagnostics, meta.tag);
 
     const content = readFileSync(result.path, 'utf-8');
     const missing = verifyWrapper(framework, content, meta, slotIdents);
@@ -367,7 +415,7 @@ function processFile(filePath, config) {
       });
     }
 
-    const handle = verifyHandle(framework, content, meta);
+    const handle = verifyHandle(framework, content, meta, config[framework]);
     if (handle) {
       diagnostics.push({
         code: 'wrapper-missing-handle',
@@ -461,11 +509,15 @@ function processFile(filePath, config) {
   if (config.html) {
     const htmlOut = generateHTML(meta, config.html, root, { prune });
     if (htmlOut.skipped) {
-      console.log(`  skip: ${meta.tag.replace(new RegExp('^' + config.prefix + '-'), '')} (interactive — use WC or React import)`);
+      const shortTag = meta.tag.startsWith(`${config.prefix}-`)
+        ? meta.tag.slice(config.prefix.length + 1)
+        : meta.tag;
+      console.log(`  skip: ${shortTag} (interactive — use WC or React import)`);
       reportStale(htmlOut.stale, htmlOut.removed);
     } else {
       const hybridTag = meta.interactivity === 'hybrid' ? ' (hybrid)' : '';
       for (const r of htmlOut.results) {
+        recordDowngrade('html', r, diagnostics, meta.tag);
         if (r.written) {
           console.log(`  html:  ${relative(root, r.path)}${hybridTag}`);
         } else {
@@ -482,6 +534,7 @@ function processFile(filePath, config) {
       reportStale(cssOut.stale, cssOut.removed);
     } else {
       for (const r of cssOut.results) {
+        recordDowngrade('css', r, diagnostics, meta.tag);
         if (r.written) {
           console.log(`  css:   ${relative(root, r.path)}`);
         } else {
@@ -496,9 +549,15 @@ function processFile(filePath, config) {
   // must not become everyone's just by being reachable from the barrel. The
   // component is still generated; it is reached by its own subpath.
   const inBarrels = !(config.barrelExclude ?? []).includes(meta.tag);
-  if (inBarrels && config.react && config.react.barrels) {
-    const reactDir = join(root, config.react.outDir);
 
+  // WC barrels are updated whenever WC barrels are explicitly enabled or any
+  // framework has barrels enabled (unless `config.wcBarrels === false`),
+  // decoupled from whether React specifically is configured.
+  const anyFrameworkBarrels = ['react', 'vue', 'svelte', 'angular', 'solid', 'preact']
+    .some((fw) => config[fw]?.barrels);
+  const shouldUpdateWCBarrels = config.wcBarrels === true
+    || (config.wcBarrels !== false && anyFrameworkBarrels);
+  if (inBarrels && shouldUpdateWCBarrels) {
     const wcBarrel = updateWCBarrel(meta, componentsDir, config.prefix);
     if (wcBarrel.updated) {
       console.log(`  barrel: ${relative(root, wcBarrel.path)} (added ${meta.className})`);
@@ -508,6 +567,11 @@ function processFile(filePath, config) {
     if (wcRootBarrel.updated) {
       console.log(`  barrel: ${relative(root, wcRootBarrel.path)} (added ${meta.className})`);
     }
+  }
+
+  // React barrel updates
+  if (inBarrels && config.react && config.react.barrels) {
+    const reactDir = join(root, config.react.outDir);
 
     const reactTierBarrel = updateReactTierBarrel(meta, reactDir);
     if (reactTierBarrel.updated) {
@@ -637,11 +701,16 @@ function preflight(config) {
   const scan = scanForNewerOutput(config, root);
   if (scan.newer.length === 0) return false;
 
-  const aborting = strict && !watchMode;
+  const findings = scan.newer.map((entry) => downgradeFinding(entry, relative(root, entry.path)));
+  const { active } = partitionAcknowledged(findings, config.acknowledge);
+  // Only abort under `--strict` when at least one downgrade finding is NOT
+  // waived by `config.acknowledge`; otherwise aborting and waiving would exit
+  // 0 having written nothing.
+  const aborting = strict && !watchMode && strictFailures(active).length > 0;
   console.error(describeDowngrade(scan, aborting));
-  for (const entry of scan.newer) {
-    reportedDowngrades.add(entry.path);
-    diagnostics.push(downgradeFinding(entry, relative(root, entry.path)));
+  for (let i = 0; i < scan.newer.length; i++) {
+    reportedDowngrades.add(scan.newer[i].path);
+    diagnostics.push(findings[i]);
   }
   return aborting;
 }
@@ -685,6 +754,47 @@ function generateCatalogOutputs(metas, config, sink) {
           file: r.path,
           framework: r.framework,
         });
+      } else if (r.priorVersion && !reportedDowngrades.has(r.path)) {
+        reportedDowngrades.add(r.path);
+        sink.push({
+          code: 'generator-downgrade',
+          message:
+            `the ${r.framework} JSX declaration file on disk was generated by prism ${r.priorVersion}, ` +
+            `and this run has rewritten it with ${VERSION}.`,
+          file: r.path,
+          framework: r.framework,
+          priorVersion: r.priorVersion,
+          version: VERSION,
+        });
+      }
+    }
+  }
+
+  // Angular secondary entry points for `barrelExclude` components, or a warning
+  // when excluded components have no secondary entry point and are therefore
+  // unreachable from a published ng-packagr library.
+  if (config.angular && (config.barrelExclude?.length ?? 0) > 0) {
+    const excludedSet = new Set(config.barrelExclude);
+    const excludedMetas = metas.filter((m) => excludedSet.has(m.tag));
+    if (config.angular.secondaryEntryPoints) {
+      for (const r of generateAngularEntryPoints(metas, config, root)) {
+        recordDowngrade('angular secondary entry point', r, sink, r.tag);
+        console.log(r.written
+          ? `angular-entry: ${relative(root, r.path)} (${r.tag})`
+          : `angular-entry: ${relative(root, r.path)} (skipped — manual file)`);
+      }
+    } else {
+      for (const m of excludedMetas) {
+        sink.push({
+          code: 'angular-barrel-excluded-unreachable',
+          message:
+            `${m.tag} is in config.barrelExclude, so it is omitted from the Angular barrels, and ` +
+            'ng-packagr does not publish a manual exports map — consumers cannot import this ' +
+            'component from the Angular package. Set `angular.secondaryEntryPoints: true` to emit ' +
+            `an ng-packagr secondary entry point for ${m.pascalName}, or acknowledge this finding.`,
+          tag: m.tag,
+          framework: 'angular',
+        });
       }
     }
   }
@@ -694,6 +804,18 @@ function generateCatalogOutputs(metas, config, sink) {
     if (!section?.packageJson) continue;
     const r = generateExportsMap(framework, section, config, root);
     console.log(`exports: ${relative(root, r.path)} (${r.subpaths} subpaths)`);
+    if (r.sideEffectsFalse) {
+      sink.push({
+        code: 'package-side-effects-false',
+        message:
+          `${framework}: ${relative(root, r.path)} sets "sideEffects": false, but generated ` +
+          'wrappers rely on bare side-effect imports to register custom elements. Bundlers may ' +
+          'tree-shake the registration and leave un-upgraded elements at runtime. Remove ' +
+          '"sideEffects": false or list the registration modules explicitly.',
+        file: r.path,
+        framework,
+      });
+    }
     for (const target of r.missing) {
       // A subpath pointing at source that isn't there — published, that is a
       // consumer's `ERR_MODULE_NOT_FOUND`. Only source targets are checked; a
@@ -777,6 +899,15 @@ function warnUnknownAcknowledgeCodes(config) {
   }
 }
 
+function warnUnknownConfigKeys(config) {
+  for (const key of config.unknownConfigKeys ?? []) {
+    diagnostics.push({
+      code: 'unknown-config-option',
+      message: `config has unknown option "${key}" — ignored; check for a typo.`,
+    });
+  }
+}
+
 function warnUnmatchedOverrides(metas, config) {
   const seen = new Set(metas.map((m) => m.tag));
   for (const tag of Object.keys(config.interactivity)) {
@@ -795,7 +926,7 @@ function warnUnmatchedOverrides(metas, config) {
  * code under --strict. Capped because a wall of lines on every run trains
  * people to scroll past it; the count is always stated in full.
  */
-function flushDiagnostics(config) {
+function flushDiagnostics(config, { checkStaleAck = true } = {}) {
   const LABELS = {
     'slot-name-not-identifier': 'slot names that are not valid identifiers',
     'slot-name-collides-with-prop': 'slots sharing a name with a prop — informational, no action',
@@ -829,10 +960,18 @@ function flushDiagnostics(config) {
     'invalid-tag': 'components skipped for an invalid tag name',
     'invalid-event': 'events dropped for an invalid name',
     'invalid-detail-key': 'detail keys dropped for an invalid name',
+    'invalid-slot': 'slots dropped for an invalid name',
+    'package-side-effects-false': 'wrapper packages marking "sideEffects": false despite side-effect registrations',
+    'angular-barrel-excluded-unreachable': 'barrel-excluded components unreachable in Angular without secondary entry points',
+    'unknown-config-option': 'unrecognized top-level prism.config.js keys',
   };
   const SHOWN = 10;
 
-  const { active, accepted, stale } = partitionAcknowledged(diagnostics, config.acknowledge);
+  const { active, accepted, stale: rawStale } = partitionAcknowledged(diagnostics, config.acknowledge);
+  // Partial runs (single-file, incremental watch edits, preflight aborts) only
+  // see a subset of components, so entries targeting other files must not be
+  // flagged as stale `unmatched-acknowledge` failures.
+  const stale = checkStaleAck ? rawStale : [];
   const open = [...active, ...stale];
 
   // Every heading carries the literal `prism: warning:` prefix — the part
@@ -928,13 +1067,19 @@ async function main() {
 
   if (singleFile) {
     console.log(`@arclux/prism — processing ${singleFile}`);
-    // The whole set, not just the one file, when runtime resolution is on:
-    // ancestry resolves against imported classes, and a subclass whose base
-    // wasn't loaded silently loses its inherited events and slots.
-    await loadRuntimeProps(config.runtime ? discoverComponents(config) : [resolve(root, singleFile)], config);
-    processFile(resolve(root, singleFile), config);
+    // The whole set (plus the explicitly named file), not just the one file,
+    // when runtime resolution is on: ancestry resolves against imported
+    // classes, and a subclass whose base wasn't loaded silently loses its
+    // inherited events and slots.
+    const targetFile = resolve(root, singleFile);
+    const runtimeFiles = config.runtime
+      ? [...new Set([...discoverComponents(config), targetFile])]
+      : [targetFile];
+    await loadRuntimeProps(runtimeFiles, config);
+    processFile(targetFile, config);
     warnUnknownAcknowledgeCodes(config);
-    flushDiagnostics(config);
+    warnUnknownConfigKeys(config);
+    flushDiagnostics(config, { checkStaleAck: false });
     console.log('Done.');
     return;
   }
@@ -956,26 +1101,34 @@ async function main() {
     if (config.css && allMetas.length > 0) {
       const bundleResults = generateCSSBundle(allMetas, config.css, root);
       for (const r of bundleResults) {
-        console.log(`\nbundle: ${relative(root, r.path)}`);
+        recordDowngrade('css bundle', r);
+        console.log(r.written
+          ? `\nbundle: ${relative(root, r.path)}`
+          : `\nbundle: ${relative(root, r.path)} (skipped — manual file)`);
       }
     }
 
+    // Sweep orphans and repair barrels BEFORE generating catalog outputs so
+    // package.json#exports never includes deleted/pruned component subpaths.
+    runSweep(allMetas, config);
     if (allMetas.length > 0) {
       generateCatalogOutputs(allMetas, config, diagnostics);
-      warnUnknownAcknowledgeCodes(config);
-      warnUnmatchedOverrides(allMetas, config);
-      flushDiagnostics(config);
-      reportOutput(allMetas);
-      runSweep(allMetas, config);
     }
+    warnUnknownAcknowledgeCodes(config);
+    warnUnknownConfigKeys(config);
+    warnUnmatchedOverrides(allMetas, config);
+    flushDiagnostics(config);
+    if (allMetas.length > 0) reportOutput(allMetas);
 
     console.log('\nWatching for changes...');
 
     const { watch } = await import('chokidar');
     const componentsDir = join(root, config.components);
+    // Chokidar v4+ removed glob support: watch tier directories directly with
+    // `depth: 0` and filter `.js` files in the handlers below.
     const watcher = watch(
-      config.tiers.map((t) => join(componentsDir, t, '*.js')),
-      { ignoreInitial: true }
+      config.tiers.map((t) => join(componentsDir, t)),
+      { ignoreInitial: true, depth: 0 }
     );
 
     // Re-discovers every component, so it doubles as the place to reconcile
@@ -989,27 +1142,44 @@ async function main() {
       const metas = currentFiles
         .map((f) => parseWithAncestry(f, config, sink))
         .filter(Boolean);
-      if (metas.length === 0) return;
-      if (config.css) {
+      if (config.css && metas.length > 0) {
         const bundleResults = generateCSSBundle(metas, config.css, root);
         for (const r of bundleResults) {
-          console.log(`  bundle: ${relative(root, r.path)}`);
+          recordDowngrade('css bundle', r, sink);
+          console.log(r.written
+            ? `  bundle: ${relative(root, r.path)}`
+            : `  bundle: ${relative(root, r.path)} (skipped — manual file)`);
         }
       }
-      generateCatalogOutputs(metas, config, sink);
       if (sweep) {
-        warnUnknownAcknowledgeCodes(config);
-        warnUnmatchedOverrides(metas, config);
-        flushDiagnostics(config);
-        reportOutput(metas);
         runSweep(metas, config);
       }
+      if (metas.length > 0) {
+        generateCatalogOutputs(metas, config, sink);
+      }
+      if (sweep) {
+        warnUnknownAcknowledgeCodes(config);
+        warnUnknownConfigKeys(config);
+        warnUnmatchedOverrides(metas, config);
+        // `rebuildBundle` parses without running wrapper checks, so skip stale-ack checks.
+        flushDiagnostics(config, { checkStaleAck: false });
+        if (metas.length > 0) reportOutput(metas);
+      }
+    };
+
+    // Serialize watch events so rapid saves or branch switches never interleave
+    // shared mutable state (`parsedCache`, `runtimeProps`, `diagnostics`).
+    let watchQueue = Promise.resolve();
+    const enqueueWatch = (fn) => {
+      watchQueue = watchQueue.then(fn, fn);
+      return watchQueue;
     };
 
     // Handlers run outside the main() promise chain, so an unguarded throw here
     // (a malformed file, a write/permission error) would be an uncaught
     // exception that kills the whole watcher. Catch, log, and keep watching.
     const handleChange = async (label, filePath) => {
+      if (!filePath.endsWith('.js')) return;
       const rel = relative(root, filePath);
       const fileName = filePath.split(/[/\\]/).pop();
       if (isIgnored(fileName, filePath, config.ignore)) return;
@@ -1023,54 +1193,83 @@ async function main() {
         // keeps reporting on the class as it was at startup. `loadModule`
         // cache-busts by mtime.
         if (config.runtime) {
-          const previous = runtimeProps.get(filePath);
-          const fresh = await resolveRuntimeProps(
-            [filePath],
-            { ...config.runtime, setup: undefined },
-            (code, message, extra = {}) => diagnostics.push({ code, message, ...extra }),
-            { bust: true }
-          );
-          const entry = fresh.get(filePath);
-          if (entry) {
-            // A re-imported module resolves its imports to the already-cached
-            // modules, so its base class is a different object and the fresh
-            // read finds no parent. The link doesn't change when a body is
-            // edited, so the known one is carried forward — otherwise a
-            // subclass would shed its inherited events on the first keystroke.
-            for (const [name, klass] of entry.classes) {
-              klass.inheritsFrom ??= previous?.classes?.get(name)?.inheritsFrom;
-            }
-            runtimeProps.set(filePath, entry);
+          if (label === 'New') {
+            // Re-resolve the full set on `add` so a newly added subclass links
+            // to any existing base class immediately.
+            await loadRuntimeProps(discoverComponents(config), config);
           } else {
-            runtimeProps.delete(filePath);
+            const previous = runtimeProps.get(filePath);
+            const fresh = await resolveRuntimeProps(
+              [filePath],
+              { ...config.runtime, setup: undefined },
+              (code, message, extra = {}) => diagnostics.push({ code, message, ...extra }),
+              { bust: true }
+            );
+            const entry = fresh.get(filePath);
+            if (entry) {
+              // A re-imported module resolves its imports to the already-cached
+              // modules, so its base class is a different object and the fresh
+              // read finds no parent. The link doesn't change when a body is
+              // edited, so the known one is carried forward — otherwise a
+              // subclass would shed its inherited events on the first keystroke.
+              for (const [name, klass] of entry.classes) {
+                klass.inheritsFrom ??= previous?.classes?.get(name)?.inheritsFrom;
+              }
+              runtimeProps.set(filePath, entry);
+            } else {
+              runtimeProps.delete(filePath);
+            }
           }
         }
         processFile(filePath, config);
+
+        // Rebuild all transitive subclasses (children, grandchildren, ...) when
+        // a base class changes so inherited props, events, and slots stay in sync.
+        const rebuilt = new Set([filePath]);
+        const bfs = [filePath];
+        while (bfs.length > 0) {
+          const parentFile = bfs.shift();
+          for (const [subFile, entry] of runtimeProps) {
+            if (rebuilt.has(subFile) || !existsSync(subFile)) continue;
+            const inheritsParent = [...(entry.classes?.values() ?? [])]
+              .some((k) => k.inheritsFrom?.file === parentFile);
+            if (inheritsParent) {
+              rebuilt.add(subFile);
+              bfs.push(subFile);
+              console.log(`  rebuilding subclass: ${relative(root, subFile)}`);
+              processFile(subFile, config);
+            }
+          }
+        }
+
         // Flushed per change, so an edit that introduces drift says so at the
         // moment it's made rather than waiting for the next full reconcile.
-        flushDiagnostics(config);
+        flushDiagnostics(config, { checkStaleAck: false });
         rebuildBundle();
       } catch (err) {
         console.error(`  error processing ${rel}: ${err.message}`);
       }
     };
 
-    watcher.on('change', (filePath) => handleChange('Changed', filePath));
-    watcher.on('add', (filePath) => handleChange('New', filePath));
+    watcher.on('change', (filePath) => enqueueWatch(() => handleChange('Changed', filePath)));
+    watcher.on('add', (filePath) => enqueueWatch(() => handleChange('New', filePath)));
 
     // Removing a component drops its styles from the rebuilt bundle and leaves
     // its per-framework wrappers orphaned — sweep so both stay in step.
-    watcher.on('unlink', (filePath) => {
+    watcher.on('unlink', (filePath) => enqueueWatch(() => {
+      if (!filePath.endsWith('.js')) return;
       const rel = relative(root, filePath);
       const fileName = filePath.split(/[/\\]/).pop();
       if (isIgnored(fileName, filePath, config.ignore)) return;
       console.log(`\nRemoved: ${rel}`);
+      parsedCache.clear();
+      runtimeProps.delete(filePath);
       try {
         rebuildBundle({ sweep: true });
       } catch (err) {
         console.error(`  error rebuilding bundle: ${err.message}`);
       }
-    });
+    }));
 
     watcher.on('error', (err) => {
       console.error('Watch error:', err.message);
@@ -1079,7 +1278,7 @@ async function main() {
     console.log('@arclux/prism — generating all');
     // Before the first write, not after the last one.
     if (preflight(config)) {
-      flushDiagnostics(config);
+      flushDiagnostics(config, { checkStaleAck: false });
       return;
     }
     const files = discoverComponents(config);
@@ -1098,19 +1297,25 @@ async function main() {
     if (config.css && allMetas.length > 0) {
       const bundleResults = generateCSSBundle(allMetas, config.css, root);
       for (const r of bundleResults) {
-        console.log(`bundle: ${relative(root, r.path)}`);
+        recordDowngrade('css bundle', r);
+        console.log(r.written
+          ? `bundle: ${relative(root, r.path)}`
+          : `bundle: ${relative(root, r.path)} (skipped — manual file)`);
       }
       console.log('');
     }
 
+    // Sweep orphans and repair barrels BEFORE generating catalog outputs so
+    // package.json#exports never includes deleted/pruned component subpaths.
+    runSweep(allMetas, config);
     if (allMetas.length > 0) {
       generateCatalogOutputs(allMetas, config, diagnostics);
-      warnUnknownAcknowledgeCodes(config);
-      warnUnmatchedOverrides(allMetas, config);
-      flushDiagnostics(config);
-      reportOutput(allMetas);
-      runSweep(allMetas, config);
     }
+    warnUnknownAcknowledgeCodes(config);
+    warnUnknownConfigKeys(config);
+    warnUnmatchedOverrides(allMetas, config);
+    flushDiagnostics(config);
+    if (allMetas.length > 0) reportOutput(allMetas);
 
     console.log('\nDone.');
   }

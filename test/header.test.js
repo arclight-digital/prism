@@ -208,3 +208,13 @@ describe('a generator overwriting newer output', () => {
     expect(generateReact(meta, config, tmpDir).priorVersion).toBe(null);
   });
 });
+
+describe('compareVersions — SemVer prereleases', () => {
+  it('orders prerelease versions below the corresponding final release and compares identifiers', () => {
+    expect(compareVersions('3.4.0-alpha.1', '3.4.0')).toBeLessThan(0);
+    expect(compareVersions('3.4.0', '3.4.0-alpha.1')).toBeGreaterThan(0);
+    expect(compareVersions('3.4.0-alpha.1', '3.4.0-beta.1')).toBeLessThan(0);
+    expect(compareVersions('3.4.0-rc.2', '3.4.0-rc.10')).toBeLessThan(0);
+    expect(compareVersions('3.4.0-rc.1', '3.4.0-rc.1')).toBe(0);
+  });
+});

@@ -6,11 +6,25 @@
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { HEADER_HTML as HEADER, claimOutput } from './header.js';
-import { tsType, passthroughMembers, acceptsChildren, typedDefault } from './types.js';
+import { tsType, customEventType, passthroughMembers, acceptsChildren, typedDefault } from './types.js';
 import { deriveBindings, boundPropNames, handlerName } from './bindings.js';
 import { localNames, slotSnippetNames, mixedCaseProps } from './identifiers.js';
-import { needsHandle, methodPhrase, handleName } from './handles.js';
+import { needsHandle, methodPhrase, handleName, elementClassIdent } from './handles.js';
 import { registerImport } from './imports.js';
+
+/**
+ * Standard HTML boolean attributes whose `false` value Svelte 5's SSR
+ * `attributes()` omits cleanly. Any OTHER boolean prop (like `pill` or
+ * `sticky`) would serialize as `pill="false"` during SSR — which Lit's
+ * presence-based Boolean converter reads as `true` — so non-HTML booleans
+ * route through `$effect` (`viaProperty`) instead.
+ */
+const HTML_BOOLEAN_ATTRS = new Set([
+  'allowfullscreen', 'async', 'autofocus', 'autoplay', 'checked', 'controls',
+  'default', 'defer', 'disabled', 'formnovalidate', 'hidden', 'inert', 'ismap',
+  'itemscope', 'loop', 'multiple', 'muted', 'nomodule', 'novalidate', 'open',
+  'playsinline', 'readonly', 'required', 'reversed', 'selected',
+]);
 
 /** Format a default value for Svelte destructuring. */
 function svelteDefault(prop) {
@@ -19,10 +33,10 @@ function svelteDefault(prop) {
 
 /**
  * Generate a Svelte 5 .svelte file for a component.
- * @param {import('./parser.js').ComponentMeta} meta
+ * @param {import('../parser.js').ComponentMeta} meta
  * @param {object} config - svelte config section
  * @param {string} root - project root
- * @returns {{ path: string, written: boolean }}
+ * @returns {{ path: string, written: boolean, priorVersion?: string|null }}
  */
 export function generateSvelte(meta, config, root) {
   const outDir = join(root, config.outDir, meta.tier);
@@ -36,42 +50,62 @@ export function generateSvelte(meta, config, root) {
 
   const lines = [HEADER];
 
-  // <script lang="ts">
-  // One snippet prop per named slot — a slot the wrapper doesn't declare and
-  // render renders nowhere, silently, with a clean build. Rendered bare, with
-  // no carrier element, so `::slotted()` rules and slot layout still see the
-  // real content; the consequence is that the `slot` attribute has to be on
-  // the consumer's own element, where a `{#snippet}` body leaves it intact.
   const slotSnippets = slotSnippetNames(meta.slots ?? [], meta.props);
-  // Only when there is somewhere to put them — see acceptsChildren.
   const takesChildren = acceptsChildren(meta);
+  const hasChildrenProp = meta.props.some((p) => p.name === 'children');
+  const emitChildrenSlot = takesChildren && !hasChildrenProp;
+  const needsSnippet = slotSnippets.size > 0 || emitChildrenSlot;
+
+  const register = registerImport(meta, config);
+  const handle = needsHandle(meta, 'svelte', config);
+  const snippetIdent = meta.className === 'Snippet' ? '__Snippet' : 'Snippet';
+  const clsIdent = elementClassIdent(meta, new Set(['Props', ...(needsSnippet ? [snippetIdent] : [])]));
 
   lines.push('<script lang="ts">');
-  const register = registerImport(meta, config);
   lines.push(`  import '${register}';`);
-  // The element's own type, for the handle below — the methods a consumer calls
-  // through it are declared on the class, not on anything prism emits.
-  const handle = needsHandle(meta, 'svelte');
-  if (handle) lines.push(`  import type { ${meta.className} } from '${register}';`);
-  // Both members that name `Snippet` are conditional, so the import is too: an
-  // unused type import fails `svelte-check` under `noUnusedLocals`, and a
-  // component with `@slot none` declares neither member.
-  if (slotSnippets.size > 0 || takesChildren) {
-    lines.push(`  import type { Snippet } from 'svelte';`);
+  if (handle) {
+    lines.push(
+      clsIdent === meta.className
+        ? `  import type { ${meta.className} } from '${register}';`
+        : `  import type { ${meta.className} as ${clsIdent} } from '${register}';`
+    );
+  }
+  if (needsSnippet) {
+    lines.push(
+      snippetIdent === 'Snippet'
+        ? `  import type { Snippet } from 'svelte';`
+        : `  import type { Snippet as ${snippetIdent} } from 'svelte';`
+    );
   }
   lines.push('');
 
   // Props interface
+  const declaredKeys = new Set([
+    ...meta.props.map((p) => p.name),
+    ...slotSnippets.values(),
+    ...(emitChildrenSlot ? ['children'] : []),
+  ]);
   lines.push('  interface Props {');
   for (const prop of meta.props) {
     lines.push(`    ${prop.name}?: ${tsType(prop)};`);
   }
   for (const [slot, ident] of slotSnippets) {
     lines.push(`    /** <slot name="${slot}"> — put slot="${slot}" on the element inside. */`);
-    lines.push(`    ${ident}?: Snippet;`);
+    lines.push(`    ${ident}?: ${snippetIdent};`);
   }
-  if (takesChildren) lines.push('    children?: Snippet;');
-  lines.push(...passthroughMembers(meta.props, '    ', slotSnippets.values()));
+  if (emitChildrenSlot) lines.push(`    children?: ${snippetIdent};`);
+  // Emit typed event handler props (`'onarc-change'?: (e: CustomEvent<...>) => void`)
+  // so inline callbacks don't fail `noImplicitAny` (`TS7006`).
+  const extraPassthroughSkip = [...slotSnippets.values()];
+  for (const event of meta.events ?? []) {
+    const key = `on${event}`;
+    if (declaredKeys.has(key)) continue;
+    declaredKeys.add(key);
+    extraPassthroughSkip.push(key);
+    const formattedKey = /^[A-Za-z_$][\w$]*$/.test(key) ? key : `'${key}'`;
+    lines.push(`    ${formattedKey}?: (e: ${customEventType(meta, event)}) => void;`);
+  }
+  lines.push(...passthroughMembers(meta.props, '    ', extraPassthroughSkip));
   lines.push('  }');
   lines.push('');
 
@@ -80,22 +114,18 @@ export function generateSvelte(meta, config, root) {
   const boundProps = boundPropNames(bindings);
   const propTypes = new Map(meta.props.map((p) => [p.name, tsType(p)]));
 
-  // A prop named after a reserved word can't be a binding name, so it is
-  // renamed on the way in (`for: forProp`). The interface key, the attribute
-  // and the element's own property all keep the real name.
   const locals = localNames(meta.props);
   const renamed = (name) => locals.get(name) !== name;
+  const allBoundNames = new Set([
+    ...locals.values(),
+    ...slotSnippets.values(),
+    ...(emitChildrenSlot ? ['children'] : []),
+  ]);
+  let restIdent = 'rest';
+  while (allBoundNames.has(restIdent)) restIdent = `_${restIdent}`;
+  let elIdent = '__el';
+  while (allBoundNames.has(elIdent) || elIdent === restIdent) elIdent = `_${elIdent}`;
 
-  // $props() destructuring with defaults. Bound props are wrapped in
-  // $bindable() so the wrapper can write to them; this is backwards
-  // compatible — a parent passing a plain value keeps working, the write
-  // just stays local.
-  //
-  // Never with a fallback. Svelte 5 throws `props_invalid_value` on
-  // `bind:checked={undefined}` when the prop has one, and
-  // `let checked = $state(); <Checkbox bind:checked />` is the idiomatic way to
-  // write that binding. The fallback bought nothing in exchange: an undefined
-  // prop leaves the element on the default it applies itself.
   const destructured = [];
   for (const prop of meta.props) {
     const init = boundProps.has(prop.name) ? '$bindable()' : svelteDefault(prop);
@@ -109,59 +139,65 @@ export function generateSvelte(meta, config, root) {
     }
   }
   for (const ident of slotSnippets.values()) destructured.push(ident);
-  if (takesChildren) destructured.push('children');
-  destructured.push('...rest');
+  if (emitChildrenSlot) destructured.push('children');
+  destructured.push(`...${restIdent}`);
 
   lines.push(`  let { ${destructured.join(', ')} }: Props = $props();`);
 
-  // Props whose name changes under lowercasing can't be attributes at all (see
-  // mixedCaseProps) — set as properties instead, and left out of the template
-  // below so no dead attribute is emitted alongside.
-  const viaProperty = mixedCaseProps(meta.props);
+  // Route props through `$effect` guarded by `!== undefined` whenever:
+  // - mixed-case (attribute lowercasing loses Lit's property name),
+  // - `$bindable()` or no static default (omitted `undefined` would clobber constructor default),
+  // - `Array` / `Object` (Svelte 5 SSR emits `[object Object]`, crashing Lit's JSON converter),
+  // - non-HTML `Boolean` (Svelte 5 SSR emits `pill="false"`, which Lit reads as `true`),
+  // - `/^on/i` (Svelte 5 treats `on*` attributes as event listeners instead of properties).
+  const mixedSet = new Set(mixedCaseProps(meta.props).map((p) => p.name));
+  const viaProperty = meta.props.filter((p) => (
+    mixedSet.has(p.name) ||
+    boundProps.has(p.name) ||
+    svelteDefault(p) === undefined ||
+    p.type === 'Array' ||
+    p.type === 'Object' ||
+    ((p.type === 'Boolean' || tsType(p) === 'boolean') && !HTML_BOOLEAN_ATTRS.has(p.name)) ||
+    /^on/i.test(p.name)
+  ));
   if (viaProperty.length > 0 || handle) {
     lines.push('');
-    lines.push('  let __el: HTMLElement | undefined = $state();');
+    lines.push(`  let ${elIdent}: HTMLElement | undefined = $state();`);
   }
   if (viaProperty.length > 0) {
+    const targetIdent = allBoundNames.has('el') ? '__host' : 'el';
     lines.push('  $effect(() => {');
-    lines.push('    const el = __el as unknown as Record<string, unknown> | undefined;');
-    lines.push('    if (!el) return;');
+    lines.push(`    const ${targetIdent} = ${elIdent} as unknown as Record<string, unknown> | undefined;`);
+    lines.push(`    if (!${targetIdent}) return;`);
     for (const prop of viaProperty) {
       const local = locals.get(prop.name);
-      // Undefined is not written through: the point is to reach the element's
-      // own default when the consumer passes nothing, not to overwrite it.
-      lines.push(`    if (${local} !== undefined) el.${prop.name} = ${local};`);
+      lines.push(`    if (${local} !== undefined) ${targetIdent}.${prop.name} = ${local};`);
     }
     lines.push('  });');
   }
 
-  // The element itself. `bind:this` on this component yields the component, so
-  // without this there is no route to the element at all — and every method the
-  // component is driven by lives on it.
   if (handle) {
     const name = handleName(meta);
+    const methodsNote = meta.methods?.length ? `, for the methods it is driven by: ${methodPhrase(meta)}` : '';
     lines.push('');
     lines.push(`  /**`);
-    lines.push(`   * The element, for the methods it is driven by: ${methodPhrase(meta)}.`);
+    lines.push(`   * The element${methodsNote}.`);
     lines.push(`   *`);
     lines.push(`   * A function rather than a property: an instance \`export\` in runes mode`);
     lines.push(`   * captures its binding once, which would be before the element exists.`);
     lines.push(`   * Reach it with \`bind:this\` on this component, then \`${name}()\`.`);
     lines.push(`   */`);
-    lines.push(`  export function ${name}(): ${meta.className} | undefined {`);
-    // `bind:this` on a tag Svelte has no entry for types as HTMLElement, so the
-    // narrowing happens here rather than on the binding, where it would be an
-    // error rather than a cast.
-    lines.push(`    return __el as ${meta.className} | undefined;`);
+    lines.push(`  export function ${name}(): ${clsIdent} | undefined {`);
+    lines.push(`    return ${elIdent} as ${clsIdent} | undefined;`);
     lines.push(`  }`);
   }
 
-  // Binding handlers. Without these the wrapper is write-only: Svelte's copy
-  // of the prop never updates, so the next unrelated re-render re-sets the
-  // stale value onto the element and silently reverts the user's input.
+  // Binding handlers.
   const handlers = new Map();
   if (bindings.size > 0) {
-    const used = new Set();
+    const used = new Set([...allBoundNames, restIdent, elIdent]);
+    const evParam = allBoundNames.has('e') ? '__e' : 'e';
+    const detailLocal = allBoundNames.has('detail') ? '__detail' : 'detail';
     lines.push('');
     lines.push('  // Two-way binding — mirror the event detail back onto the prop, then');
     lines.push('  // forward to the consumer\'s own handler, which {...rest} would otherwise');
@@ -169,14 +205,15 @@ export function generateSvelte(meta, config, root) {
     for (const [event, props] of bindings) {
       const fn = handlerName(event, used, '__on');
       handlers.set(event, fn);
-      lines.push(`  function ${fn}(e: Event) {`);
-      lines.push(`    const detail = (e as CustomEvent).detail as Record<string, unknown> | null;`);
-      lines.push('    if (detail) {');
+      const evType = customEventType(meta, event);
+      lines.push(`  function ${fn}(${evParam}: Event) {`);
+      lines.push(`    const ${detailLocal} = (${evParam} as ${evType}).detail as Record<string, unknown> | null;`);
+      lines.push(`    if (${detailLocal} && typeof ${detailLocal} === 'object') {`);
       for (const { prop, key } of props) {
-        lines.push(`      if ('${key}' in detail) ${locals.get(prop)} = detail.${key} as ${propTypes.get(prop)};`);
+        lines.push(`      if ('${key}' in ${detailLocal}) ${locals.get(prop)} = ${detailLocal}.${key} as ${propTypes.get(prop)};`);
       }
       lines.push('    }');
-      lines.push(`    (rest['on${event}'] as ((e: Event) => void) | undefined)?.(e);`);
+      lines.push(`    (${restIdent}['on${event}'] as ((e: Event) => void) | undefined)?.(${evParam});`);
       lines.push('  }');
     }
   }
@@ -184,16 +221,13 @@ export function generateSvelte(meta, config, root) {
   lines.push('</script>');
   lines.push('');
 
-  // Template
-  // Shorthand `{name}` unless the local was renamed — `{forProp}` would bind
-  // the wrong attribute, so those spell out `for={forProp}`.
   const byProperty = new Set(viaProperty.map((p) => p.name));
   const attrList = meta.props
     .filter((p) => !byProperty.has(p.name))
     .map((p) => (renamed(p.name) ? `${p.name}={${locals.get(p.name)}}` : `{${p.name}}`));
-  if (viaProperty.length > 0 || handle) attrList.push('bind:this={__el}');
+  if (viaProperty.length > 0 || handle) attrList.push(`bind:this={${elIdent}}`);
   const attrs = attrList.join(' ');
-  const attrStr = attrs ? ` ${attrs} {...rest}` : ' {...rest}';
+  const attrStr = attrs ? ` ${attrs} {...${restIdent}}` : ` {...${restIdent}}`;
 
   if (handlers.size === 0) {
     lines.push(`<${meta.tag}${attrStr}>`);
@@ -204,9 +238,6 @@ export function generateSvelte(meta, config, root) {
     }
     lines.push('>');
   }
-  // Named slots first, then the default children. Order is cosmetic — the
-  // shadow slot decides where content lands — but keeps the emitted markup
-  // reading like the component's own.
   for (const ident of slotSnippets.values()) {
     lines.push(`  {@render ${ident}?.()}`);
   }

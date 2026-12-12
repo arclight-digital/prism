@@ -12,9 +12,9 @@
  * sentinel-bearing file in a target directory that isn't in it.
  */
 
-import { readdirSync, existsSync, statSync } from 'node:fs';
-import { join } from 'node:path';
-import { removeGenerated } from './header.js';
+import { readdirSync, existsSync, statSync, readFileSync, unlinkSync, rmdirSync } from 'node:fs';
+import { join, basename, dirname } from 'node:path';
+import { removeGenerated, isPrismGenerated } from './header.js';
 
 /**
  * How each framework target names its files. `tiered` targets nest output one
@@ -59,6 +59,7 @@ function expectedOutputs(metas, config, root) {
     if (name) expected.get(dir).add(name);
   };
 
+  const excludedSet = new Set(config.barrelExclude ?? []);
   for (const { key, ext } of FRAMEWORK_TARGETS) {
     const cfg = config[key];
     if (!cfg) continue;
@@ -66,6 +67,11 @@ function expectedOutputs(metas, config, root) {
     // have components: emptying a tier is exactly when its leftovers matter.
     for (const tier of config.tiers) add(join(root, cfg.outDir, tier), null);
     for (const meta of metas) {
+      // Excluded Angular components live in their own secondary entry point
+      // directory (`<pkgDir>/<PascalName>/<PascalName>.ts`) when enabled.
+      if (key === 'angular' && cfg.secondaryEntryPoints && excludedSet.has(meta.tag)) {
+        continue;
+      }
       add(join(root, cfg.outDir, meta.tier), `${meta.pascalName}${ext}`);
     }
   }
@@ -77,8 +83,11 @@ function expectedOutputs(metas, config, root) {
   if (config.css) {
     const dir = join(root, config.css.outDir);
     add(dir, null);
-    // The bundle is written from all metas at once and owns its own name.
+    // The bundle and emitted standalone baseCSS own their names.
     add(dir, `${config.prefix}-ui.css`);
+    if (config.css.baseCSS && config.css.emitBaseCSS !== false) {
+      add(dir, basename(config.css.baseCSS));
+    }
     for (const meta of metas) add(dir, `${base(meta, config.prefix)}.css`);
   }
 
@@ -98,7 +107,8 @@ function expectedOutputs(metas, config, root) {
 }
 
 function base(meta, prefix) {
-  return meta.tag.replace(new RegExp('^' + prefix + '-'), '');
+  const lead = `${prefix}-`;
+  return meta.tag.startsWith(lead) ? meta.tag.slice(lead.length) : meta.tag;
 }
 
 /**
@@ -147,6 +157,54 @@ export function sweepOrphans(metas, config, root, { apply = false } = {}) {
       const r = removeGenerated(join(dir, fileName), { apply });
       if (r.stale) stale.push(r.path);
       if (r.removed) removed.push(r.path);
+    }
+  }
+
+  // Sweep orphaned Prism-owned Angular secondary entry points (`<pkgDir>/<PascalName>/`)
+  // when a previously excluded component was deleted or removed from `barrelExclude`.
+  if (config.angular?.secondaryEntryPoints) {
+    const pkgDir = dirname(join(root, config.angular.outDir));
+    const excludedSet = new Set(config.barrelExclude ?? []);
+    const expectedEntries = new Set(
+      metas.filter((m) => excludedSet.has(m.tag)).map((m) => m.pascalName)
+    );
+    if (existsSync(pkgDir)) {
+      for (const entry of readdirSync(pkgDir)) {
+        if (expectedEntries.has(entry)) continue;
+        const entryDir = join(pkgDir, entry);
+        try {
+          if (!statSync(entryDir).isDirectory()) continue;
+        } catch {
+          continue;
+        }
+        const pubApi = join(entryDir, 'public-api.ts');
+        if (!existsSync(pubApi)) continue;
+        // Safety: only touch secondary entry points whose `public-api.ts` carries our sentinel.
+        if (!isPrismGenerated(readFileSync(pubApi, 'utf-8'))) continue;
+
+        const rPub = removeGenerated(pubApi, { apply });
+        if (rPub.stale) stale.push(rPub.path);
+        if (rPub.removed) removed.push(rPub.path);
+
+        const compPath = join(entryDir, `${entry}.ts`);
+        if (existsSync(compPath)) {
+          const rComp = removeGenerated(compPath, { apply });
+          if (rComp.stale) stale.push(rComp.path);
+          if (rComp.removed) removed.push(rComp.path);
+        }
+
+        const ngPkg = join(entryDir, 'ng-package.json');
+        if (existsSync(ngPkg)) {
+          stale.push(ngPkg);
+          if (apply) {
+            unlinkSync(ngPkg);
+            removed.push(ngPkg);
+          }
+        }
+        if (apply) {
+          try { rmdirSync(entryDir); } catch { /* leave non-empty user dirs intact */ }
+        }
+      }
     }
   }
 

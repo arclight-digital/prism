@@ -1742,3 +1742,286 @@ describe('an attribute bound to a string built in render()', () => {
     expect(parseComponent(src, 'card.js', 'arc', {}, []).template).toContain(`class="card\${this._linked ? ' card--linked' : ''}"`);
   });
 });
+
+describe('parser audit regressions', () => {
+  it('handles braces inside string literals in constructor and template literals', () => {
+    const src = `
+      import { LitElement, html } from 'lit';
+      export class ArcBraces extends LitElement {
+        static properties = {
+          pattern: { type: String },
+          label: { type: String },
+        };
+        constructor() {
+          super();
+          this.pattern = "{foo}";
+          this.label = 'after-brace';
+        }
+        render() {
+          return html\`<div data-x="\${this.pattern ? { a: 1 }.a : ''}">\` + \`</div>\`;
+        }
+      }
+      customElements.define('arc-braces', ArcBraces);
+    `;
+    const meta = parseComponent(src, '/src/content/braces.js', 'arc');
+    expect(meta.props.find((p) => p.name === 'pattern')?.default).toBe('"{foo}"');
+    expect(meta.props.find((p) => p.name === 'label')?.default).toBe("'after-brace'");
+  });
+
+  it('handles escaped backticks and nested object braces inside template expressions', () => {
+    const src = `
+      import { LitElement, html } from 'lit';
+      export class ArcTpl extends LitElement {
+        render() {
+          const obj = { a: 1 };
+          return html\`<pre>\\\`code\\\` \${({ k: obj.a }).k}</pre><slot></slot>\`;
+        }
+      }
+      customElements.define('arc-tpl', ArcTpl);
+    `;
+    const meta = parseComponent(src, '/src/content/tpl.js', 'arc');
+    expect(meta.hasDefaultSlot).toBe(true);
+    expect(meta.template).toContain('<pre>');
+    expect(meta.template).toContain('<slot></slot>');
+  });
+
+  it('evaluates ===, &&, destructured locals, and ternary returns in extractTemplate', () => {
+    const src = `
+      import { LitElement, html } from 'lit';
+      export class ArcBranch extends LitElement {
+        static properties = {
+          mode: { type: String },
+          active: { type: Boolean },
+        };
+        constructor() {
+          super();
+          this.mode = 'pill';
+          this.active = true;
+        }
+        render() {
+          const { mode, active } = this;
+          return mode === 'pill' && active
+            ? html\`<span class="pill"><slot></slot></span>\`
+            : html\`<div class="plain"></div>\`;
+        }
+      }
+      customElements.define('arc-branch', ArcBranch);
+    `;
+    const meta = parseComponent(src, '/src/content/branch.js', 'arc');
+    expect(meta.template).toContain('class="pill"');
+    expect(meta.template).not.toContain('class="plain"');
+  });
+
+  it('allows semicolons inside object-literal JSDoc types and uppercase string unions without false warnings', () => {
+    const diags = [];
+    const src = `
+      import { LitElement, html } from 'lit';
+      /**
+       * @tag arc-http
+       * @prop {'GET' | 'POST' | 'DELETE'} method - HTTP verb
+       * @prop {{ label: string; value: number }[]} items - list items
+       * @prop {string | null} [optionalLabel] - bracketed optional syntax
+       */
+      export class ArcHttp extends LitElement {
+        static properties = {
+          method: { type: String },
+          items: { type: Array },
+          optionalLabel: { type: String },
+        };
+        render() { return html\`<slot></slot>\`; }
+      }
+      customElements.define('arc-http', ArcHttp);
+    `;
+    const meta = parseComponent(src, '/src/data/http.js', 'arc', {}, diags);
+    expect(diags).toEqual([]);
+    expect(meta.props.find((p) => p.name === 'method')?.values).toEqual(['GET', 'POST', 'DELETE']);
+    expect(meta.props.find((p) => p.name === 'items')?.docType).toBe('{ label: string; value: number }[]');
+    expect(meta.props.find((p) => p.name === 'optionalLabel')?.docType).toBe('string | null');
+  });
+
+  it('matches CSS enum values via custom prop.attribute name', () => {
+    const src = `
+      import { LitElement, html, css } from 'lit';
+      export class ArcAlign extends LitElement {
+        static properties = {
+          textAlign: { type: String, attribute: 'text-align' },
+        };
+        static styles = css\`
+          :host([text-align="start"]) { text-align: left; }
+          :host([text-align="center"]) { text-align: center; }
+        \`;
+        render() { return html\`<slot></slot>\`; }
+      }
+      customElements.define('arc-align', ArcAlign);
+    `;
+    const meta = parseComponent(src, '/src/content/align.js', 'arc');
+    expect(meta.props.find((p) => p.name === 'textAlign')?.values).toEqual(['start', 'center']);
+  });
+
+  it('classifies shadowRoot?.querySelector and pointer handlers as interactive', () => {
+    const src = `
+      import { LitElement, html } from 'lit';
+      export class ArcDrag extends LitElement {
+        _onDown() { this.shadowRoot?.querySelector('.handle')?.focus(); }
+        render() { return html\`<div class="handle" @pointerdown=\${this._onDown}><slot></slot></div>\`; }
+      }
+      customElements.define('arc-drag', ArcDrag);
+    `;
+    const meta = parseComponent(src, '/src/input/drag.js', 'arc');
+    expect(meta.interactivity).toBe('interactive');
+    expect(meta.classification.signals.handlers).toContain('pointerdown');
+    expect(meta.classification.signals.imperativeDOM).toBe(true);
+  });
+
+  it('rejects malformed slot names with an invalid-slot diagnostic', () => {
+    const diags = [];
+    const src = `
+      import { LitElement, html } from 'lit';
+      /**
+       * @tag arc-evil-slot
+       * @slot bad"><script>alert(1)</script> - injection attempt
+       * @slot header - safe slot
+       */
+      export class ArcEvilSlot extends LitElement {
+        render() { return html\`<slot name="header"></slot>\`; }
+      }
+      customElements.define('arc-evil-slot', ArcEvilSlot);
+    `;
+    const meta = parseComponent(src, '/src/content/evil-slot.js', 'arc', {}, diags);
+    expect(meta.slots).toEqual(['header']);
+    expect(diags.some((d) => d.code === 'invalid-slot')).toBe(true);
+  });
+
+  it('extracts typed @fires CustomEvent payload definitions and supports hyphenated tiers', () => {
+    const src = `
+      import { LitElement, html } from 'lit';
+      /**
+       * @tag my-ui-slider
+       * @fires {CustomEvent<{ value: number }>} my-ui-change - emitted on slide
+       */
+      export class MyUiSlider extends LitElement {
+        static properties = { value: { type: Number } };
+        render() { return html\`<slot></slot>\`; }
+      }
+      customElements.define('my-ui-slider', MyUiSlider);
+    `;
+    const meta = parseComponent(src, '/src/form-controls/slider.js', 'my-ui');
+    expect(meta.tier).toBe('form-controls');
+    expect(meta.pascalName).toBe('Slider');
+    expect(meta.eventTypes['my-ui-change']).toBe('{ value: number }');
+  });
+});
+
+describe('challenger-verified parser hardening', () => {
+  it('rejects code injection via quoted static properties keys and unbalanced/top-level-comma docTypes while keeping arrow callbacks', () => {
+    const diags = [];
+    const src = `
+      import { LitElement, html } from 'lit';
+      /**
+       * @tag arc-sec
+       * @prop {any, globalThis.alert(1)} badComma
+       * @prop {any = globalThis.alert(1)} badEq
+       * @prop {Array<string} badUnclosed
+       * @prop {(value: string) => void} onFormat
+       */
+      export class ArcSec extends LitElement {
+        static properties = {
+          'x?: string; } console.log("pwn"); interface Y { y': { type: String },
+          badComma: { type: String },
+          badEq: { type: String },
+          badUnclosed: { type: Array },
+          onFormat: { type: Object },
+        };
+        render() { return html\`<slot></slot>\`; }
+      }
+      customElements.define('arc-sec', ArcSec);
+    `;
+    const meta = parseComponent(src, '/src/content/sec.js', 'arc', {}, diags);
+    expect(meta.props.some((p) => p.name.includes('console.log'))).toBe(false);
+    expect(meta.props.find((p) => p.name === 'badComma')?.docType).toBe('');
+    expect(meta.props.find((p) => p.name === 'badEq')?.docType).toBe('');
+    expect(meta.props.find((p) => p.name === 'badUnclosed')?.docType).toBe('');
+    expect(meta.props.find((p) => p.name === 'onFormat')?.docType).toBe('(value: string) => void');
+  });
+
+  it('preserves outer template when render() contains .map(() => { return html`...`; }) and ignores _render()', () => {
+    const src = `
+      import { LitElement, html } from 'lit';
+      export class ArcList extends LitElement {
+        static properties = { items: { type: Array } };
+        _render() { return html\`<div class="wrong"></div>\`; }
+        render() {
+          return html\`<ul class="outer">\${this.items.map((x) => {
+            const t = x.label;
+            return html\`<li class="inner">\${t}</li>\`;
+          })}</ul>\`;
+        }
+      }
+      customElements.define('arc-list', ArcList);
+    `;
+    const meta = parseComponent(src, '/src/data/list.js', 'arc');
+    expect(meta.template).toContain('class="outer"');
+  });
+
+  it('handles semicolon-less fields followed by JSDoc comments, trailing // comments in defaults, and prop comments', () => {
+    const diags = [];
+    const src = `
+      import { LitElement, html } from 'lit';
+      /**
+       * class ArcNote example in JSDoc
+       * @fires { CustomEvent<{ id: string }> } arc-open - spaces inside braces
+       */
+      export class ArcNote extends LitElement {
+        static properties = {
+          open: {
+            // not state: true
+            type: Boolean,
+          },
+          size: { type: String } // trailing comment on last prop
+        }
+        open = false
+        /** Open the note */
+        show() { this.open = true }
+        constructor() {
+          super()
+          this.size = 'md' // default size
+        }
+        render() { return html\`<slot></slot>\` }
+      }
+      customElements.define('arc-note', ArcNote);
+    `;
+    const meta = parseComponent(src, '/src/content/note.js', 'arc', {}, diags);
+    expect(diags).toEqual([]);
+    expect(meta.methods).toEqual(['show']);
+    expect(meta.props.map((p) => p.name)).toEqual(['open', 'size']);
+    expect(meta.props.find((p) => p.name === 'size')?.default).toBe("'md'");
+    expect(meta.events).toContain('arc-open');
+    expect(meta.eventTypes['arc-open']).toBe('{ id: string }');
+  });
+
+  it('does not confuse --*-display custom properties with display: none/inline or <slot> in JSDoc with real slots', () => {
+    const diags = [];
+    const src = `
+      import { LitElement, html, css } from 'lit';
+      /**
+       * No default <slot> is rendered here.
+       * @slot none
+       */
+      export class ArcIcon extends LitElement {
+        static properties = { variant: { type: String } };
+        static styles = css\`
+          :host { --icon-display: none; --other-display: inline; display: inline-flex; }
+          :host(:not([disabled])[variant="danger"]) { color: red; }
+        \`;
+        render() { return html\`<svg></svg>\`; }
+      }
+      customElements.define('arc-icon', ArcIcon);
+    `;
+    const meta = parseComponent(src, '/src/content/icon.js', 'arc', {}, diags);
+    expect(meta.interactivity).toBe('static');
+    expect(meta.hostDisplay).toBe('inline-flex');
+    expect(meta.hasDefaultSlot).toBe(false);
+    expect(meta.noDefaultSlot).toBe(true);
+    expect(meta.props.find((p) => p.name === 'variant')?.values).toEqual(['danger']);
+  });
+});

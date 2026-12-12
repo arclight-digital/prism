@@ -17,7 +17,7 @@
 
 import { openSync, readSync, closeSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { Buffer } from 'node:buffer';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { VERSION, isPrismGenerated, generatedVersion, compareVersions } from './generators/header.js';
 
 /**
@@ -59,6 +59,15 @@ function outputDirs(config, root) {
   }
   for (const key of ['css', 'html']) {
     if (config[key]) dirs.add(join(root, config[key].outDir));
+  }
+  if (config.angular?.secondaryEntryPoints) {
+    const pkgDir = dirname(join(root, config.angular.outDir));
+    if (existsSync(pkgDir)) {
+      for (const name of readdirSync(pkgDir)) {
+        const entryDir = join(pkgDir, name);
+        if (existsSync(join(entryDir, 'public-api.ts'))) dirs.add(entryDir);
+      }
+    }
   }
   if (config.jsxTypes) dirs.add(join(root, config.jsxTypes.outDir));
   return [...dirs];

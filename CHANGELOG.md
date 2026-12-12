@@ -1,5 +1,141 @@
 # Changelog
 
+## 4.0.0 — 2026-12-12
+
+Full audit and hardening release across all six framework generators, the parser,
+CSS/HTML transforms, JSX declarations, barrels, exports maps, and CLI.
+
+### Breaking
+
+- **New `--strict` failures.** `package-side-effects-false` (flags wrapper
+  packages marking `"sideEffects": false` despite bare element-registration
+  imports), `angular-barrel-excluded-unreachable` (flags `barrelExclude`
+  components under Angular when `angular.secondaryEntryPoints` is not enabled),
+  `invalid-slot`, and Vue's reserved props (`key`, `ref`, `ref_for`, `ref_key`,
+  `is`) under `framework-reserved` now fail a `--strict` run.
+- **CLI and config validation.** Unknown CLI flags and missing values after
+  `--config` / `--report-json` now exit `1` instead of being silently ignored.
+  Invalid `config.prefix`, `config.tiers` (path separators / `..`),
+  `config.ignore` (non-array), `config.handles`, and enabled sections without
+  `outDir` now throw at load time.
+- **Solid upgraded to Solid 2 (`solid-js@^2.0.0`, `@solidjs/web@^2.0.0`).**
+  Wrappers now import `omit`/`onCleanup`/`Component`/`VoidComponent` from
+  `solid-js` and `dynamic`/`isServer`/`JSX` from `@solidjs/web`, rendering via
+  module-level `dynamic(() => tag, { static: true })` (zero memo/owner overhead
+  and no per-file `declare module`, eliminating `TS2717` collisions with
+  `solid-jsx.d.ts`). Component props extend `Omit<JSX.HTMLAttributes<...>, ...>`
+  (replacing `classList` with Solid 2's native `class` string/array/object form),
+  use `prop:` on the client and lowercase HTML attributes on SSR (`isServer`),
+  and attach hyphenated custom events via a stable `ref` callback + `onCleanup`
+  (since Solid 2 removed `on:`/`attr:`/`bool:`/`use:` and lowercases camelCase
+  `on*`). `solid-jsx.d.ts` now augments `@solidjs/web` with typed `prop:*`
+  entries and requires `"jsxImportSource": "@solidjs/web"`.
+  Handle refs use `JSX.Ref<ClassName>` (supporting Solid 2 ref arrays), and
+  `@slot none` components use `VoidComponent` to forbid children at compile time.
+- **React wrappers no longer synthesize `onClick: 'click' as EventName<Event>`.**
+  `@lit/react` inherits React's native `MouseEventHandler`, restoring
+  `React.MouseEvent` (with `metaKey`, `clientX`, etc.) instead of downgrading
+  `onClick` to bare `Event`. React wrappers also emit `import * as React from 'react'`
+  for `esModuleInterop: false` compatibility.
+- **Angular wrappers require Angular `>=16.1` (`booleanAttribute` / `numberAttribute`).**
+  Boolean and numeric `@Input()` setters now apply AOT-safe wrappers around
+  `booleanAttribute` / `numberAttribute` that preserve `undefined`/`null`, CVA
+  now updates live on `<prefix>-input` and marks touched on `focusout`, and
+  form resets preserve declared defaults (e.g. `high: 100`) instead of `0`.
+- **Light-DOM CSS output changes.** `:host(:not([attr]))` boolean negations now
+  emit `:not([attr])` (consistent with `:host([attr])`), per-component
+  `@keyframes` are namespaced (`<tag>-<name>`) to prevent cross-component bundle
+  collisions, and standalone `baseCSS` is emitted alongside per-component CSS by
+  default (opt out with `css.emitBaseCSS: false`).
+- **WC barrels are decoupled from React.** Web-component barrels now update
+  whenever *any* framework has `barrels: true` (opt out with `wcBarrels: false`).
+
+### Added
+
+- **Angular secondary entry points (`angular.secondaryEntryPoints: true`).**
+  Components in `config.barrelExclude` are emitted directly into
+  `<pkgDir>/<PascalName>/<PascalName>.ts` with `ng-package.json` and
+  `public-api.ts`, staying strictly within `ng-packagr`'s secondary `rootDir`,
+  and are tracked by `sweepOrphans` and `preflight`.
+- **Universal handles opt-in (`config.handles: 'all'`).** Exposes element
+  handles/refs even on components with no public imperative methods.
+- **React Server Components opt-in (`react.useClient: true`).** Emits
+  `'use client';` at the top of React wrappers.
+- **Typed `@fires {CustomEvent<Detail>}` payloads.** Safe, portable event detail
+  types propagate into all six framework wrappers and React `jsxTypes`.
+- **Runtime `observedAttributes` extras & writable prototype accessors.**
+  `config.runtime` now discovers extra boolean attributes registered outside
+  `elementProperties` (e.g. `no-*` flags) and public writable prototype
+  accessors (excluding read-only getters), surfacing extra attributes in
+  `jsxTypes`.
+- **CLI `--help` / `--version` and `unknown-config-option` warnings.** Added
+  `./package.json` to Prism's own `exports` map.
+
+### Fixed
+
+- **Vue 3 wrappers:** Defaultless `Boolean` props receive explicit `undefined`
+  in `withDefaults` (fixing `<Clock />` 24-hour lock); filtered `computed`
+  `__attrs` omits `undefined` (fixing `<Calendar />` Jan 1900 / Year 0) and
+  prefixes `v === false` and `/^on[^a-z]/` keys with `.` (preventing Vue 3 SSR
+  `pill="false"` attributes and `onLabel` event-listener hijacking); named slots
+  use a valid ASCII-letter helper (`PrismSlot`) that stamps `slot="<name>"` onto
+  slotted VNodes (wrapping hoisted `Static` and non-whitespace `Text` nodes);
+  event handlers accept `Event` and guard `typeof detail === 'object'`.
+- **Preact wrappers:** Stopped destructuring regular component props (fixing
+  `undefined` → `''` default clobbering); explicit `ComponentChildren` import;
+  `useLayoutEffect` + `handlersRef` (fixing early-event drops and inline
+  callback churn, widened with `| undefined` for `exactOptionalPropertyTypes`);
+  `{ ...rest, ref }` ordering; `on*` props routed safely via `useLayoutEffect`
+  instead of crashing `setProperty`; `style` object support.
+- **Solid 2 wrappers:** Full Solid 2 migration (`@solidjs/web`, `omit`,
+  static `dynamic()`, `VoidComponent`, `JSX.HTMLAttributes` passthrough,
+  `isServer` SSR attribute branch omitting complex/`attribute: false` props,
+  `prop:` client bindings preserving constructor defaults, and `ref` +
+  `onCleanup` custom event listeners forwarding single and array refs); 0-prop
+  components omit unused `omit`/`isServer`/`onCleanup` under `noUnusedLocals`.
+- **Svelte 5 wrappers:** Routes `$bindable()`, mixedCase, defaultless, `Array`,
+  `Object`, non-HTML `Boolean` (preventing SSR `pill="false"`), and `/^on/`
+  props through guarded `$effect`; collision-guards internal locals (`el`, `e`,
+  `detail`, `rest`, `__el`); renames `$`-leading props; emits typed `on<event>`
+  handlers on `Props`.
+- **Angular wrappers:** Unified two-way and CVA listeners into `host` metadata
+  (eliminating constructor `addEventListener` leaks and fixing zoneless/`OnPush`
+  CD); 0-prop components omit unused `_el`/`ElementRef`/`inject`/`import type`;
+  partial composite `writeValue` coalesces per-part defaults; host event params
+  typed as `Event` for Angular 20 `typeCheckHostBindings`.
+- **All wrappers & shared helpers:** Collision-aliased framework imports and
+  `className === pascalName` across all six generators; fixed `children` prop
+  collisions; hardened `typedDefault()` against unscoped identifiers,
+  `Number('') === 0`, and incompatible `docType` shapes; intersected
+  `deriveBindings` with `meta.events`; included normalized slot snippet names in
+  `handleName()`.
+- **JSX declarations:** Uses `Omit<BaseAttributes, ...>` when component props
+  collide with base HTML attributes; upgrades Solid to Solid 2 (`@solidjs/web`,
+  `SolidJSX.HTMLAttributes<HTMLElement>`, typed `prop:*` members); updates
+  Preact label for Preact 10/11 compatibility; adds typed `ref`, React
+  `'on<ev>'`, tightened `style`, and PascalCase base names for hyphenated
+  prefixes.
+- **CLI & watch mode:** Fixed `prism --watch` under `chokidar@5` (watches tier
+  directories with `depth: 0` instead of removed glob patterns); runs
+  `runSweep()` *before* `generateCatalogOutputs()` so `--prune` never leaves
+  deleted components in `package.json#exports`; fixed base-class diagnostic
+  caching in `parseWithAncestry`, false `unmatched-acknowledge` in partial runs,
+  acknowledged `generator-downgrade` aborts, zero-meta diagnostic flushing,
+  `pathToFileURL()` config loading, serialized watch queue, and transitive
+  subclass rebuilds.
+- **Parser & CSS/HTML/Barrels/Exports:** Hardened quoted property keys and
+  `unsafeDocTypeChars` (balanced `{}()[]<>` with `=>` arrow support); fixed
+  `extractTemplate` `.map()` `lastIndex`, `endOfFieldValue` comments/division,
+  `@fires` whitespace, `--*-display` false matches, and `<slot>` in comments;
+  eliminated `:host(...)` ReDoS and fixed statement at-rules, CSS nesting,
+  `:host-context()`, `::part()`, and repeated animation names; escaped `"` as
+  `&quot;` in inline HTML `style="..."` and preserved SVG data URIs,
+  `@keyframes`, and nested at-rules; fixed `resolveTokens` comments with `var(`;
+  fixed Prettier-wrapped barrel duplicates, dotted extensionless specifiers
+  (`./theme.service`), `wcBarrels: false` in `pruneBarrels`, and custom export
+  preservation + dynamic `outDir` prefix in `exports-map.js`; fixed SemVer
+  prerelease ordering in `compareVersions()`.
+
 ## 3.4.0 — 2026-09-29
 
 ### Added

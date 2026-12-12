@@ -2,7 +2,7 @@
  * The opt-in JSX declaration files.
  *
  * Two things here are worth more than the rest: that the Solid file augments
- * `solid-js/jsx-runtime` rather than `solid-js`, and that a wrong enum value is
+ * `@solidjs/web` rather than `solid-js`, and that a wrong enum value is
  * a compile error. The first is the difference between a file that types
  * something and one that types nothing with no diagnostic; the second is the
  * whole reason a consumer on the native path wants the file at all.
@@ -67,10 +67,8 @@ describe('generateJSXTypes', () => {
     const files = write();
     expect(files.react).toContain("declare module 'react' {");
     expect(files.preact).toContain("declare module 'preact' {");
-    // Not `solid-js`. Augmenting the main entry declares a second, unrelated JSX
-    // namespace that nothing consults — and merging into an unused namespace is
-    // not an error, so there is no diagnostic to notice.
-    expect(files.solid).toContain("declare module 'solid-js/jsx-runtime' {");
+    // Solid 2 resolves JSX.IntrinsicElements through `@solidjs/web`, not `solid-js`.
+    expect(files.solid).toContain("declare module '@solidjs/web' {");
     expect(files.solid).not.toContain("declare module 'solid-js' {");
   });
 
@@ -113,11 +111,16 @@ describe('generateJSXTypes', () => {
 
   it('gives each framework its own base attribute set', () => {
     const files = write();
-    // Solid's is the one carrying real information: `on:` is how a custom event
-    // is reached from JSX with no ref, and `prop:` is how an array gets there.
-    expect(files.solid).toContain('[directive: `on:${string}`]: unknown;');
-    expect(files.solid).toContain('[directive: `prop:${string}`]: unknown;');
-    expect(files.solid).not.toContain('className');
+    // Solid 2 extends `@solidjs/web`'s HTMLAttributes and emits typed `prop:*`
+    // property bindings (without removed Solid 1 `on:`/`classList` directives).
+    expect(files.solid).toContain("import type { JSX as SolidJSX } from '@solidjs/web';");
+    expect(files.solid).toContain('type ArcBaseAttributes = SolidJSX.HTMLAttributes<HTMLElement>;');
+    expect(files.solid).toContain("'prop:confirmLabel'?: string;");
+    expect(files.solid).toContain("'prop:count'?: number;");
+    const solidDecls = files.solid.slice(files.solid.indexOf('declare module'));
+    expect(solidDecls).not.toContain('className');
+    expect(solidDecls).not.toContain('classList');
+    expect(solidDecls).not.toContain('on:');
     // React takes className; Preact needs both spellings of tabindex.
     expect(files.react).toContain('className?: string;');
     expect(files.preact).toContain('tabindex?: number;');
@@ -188,5 +191,34 @@ describe('generateJSXTypes', () => {
     // The other two are unaffected — one foreign file is not a reason to stop
     // writing the rest.
     expect(results.filter((r) => r.written)).toHaveLength(2);
+  });
+});
+
+describe('generateJSXTypes — audit regressions', () => {
+  it('emits extraAttributes from observedAttributes, typed Solid/React events, and Omit on colliding base props', () => {
+    const meta = parseComponent(source, '/src/input/input.js', 'arc');
+    meta.props.push({ name: 'title', type: 'Number', default: '0', reflect: false, values: [] });
+    meta.extraAttributes = ['no-border', 'no-padding'];
+    meta.events = ['arc-change'];
+    meta.eventTypes = { 'arc-change': 'CustomEvent<{ value: string }>' };
+
+    const results = generateJSXTypes([meta], config({ prefix: 'my-ui' }), tmpDir);
+    const byFw = Object.fromEntries(results.map((r) => [r.framework, readFileSync(r.path, 'utf-8')]));
+
+    // Hyphenated prefix becomes valid PascalCase identifier.
+    expect(byFw.react).toContain('type MyUiBaseAttributes = {');
+    // Colliding `title` prop omits `title` from base attributes so it doesn't collapse to `never`.
+    expect(byFw.react).toContain("Omit<MyUiBaseAttributes, 'title'> & {");
+    // Extra observedAttributes appear as boolean props.
+    expect(byFw.react).toContain("'no-border'?: boolean;");
+    expect(byFw.react).toContain("'no-padding'?: boolean;");
+    // Typed custom event bindings on React; Solid 2 omits removed `on:` directive
+    // and omits overlapping base keys from SolidJSX.HTMLAttributes.
+    expect(byFw.solid).not.toContain("'on:arc-change'");
+    expect(byFw.solid).toContain("Omit<MyUiBaseAttributes,");
+    expect(byFw.solid).toContain("'prop:title'?: number;");
+    expect(byFw.react).toContain("'onarc-change'?: (e: CustomEvent<{ value: string }>) => void;");
+    // Tightened style type.
+    expect(byFw.react).toContain('style?: string | Record<string, string | number>;');
   });
 });

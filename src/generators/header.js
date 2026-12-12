@@ -65,13 +65,40 @@ export function generatedVersion(content) {
  * @returns {number}
  */
 export function compareVersions(a, b) {
-  const parts = (v) => v.split('-')[0].split('.').map((n) => Number.parseInt(n, 10) || 0);
-  const [x, y] = [parts(a), parts(b)];
-  for (let i = 0; i < Math.max(x.length, y.length); i++) {
-    const d = (x[i] ?? 0) - (y[i] ?? 0);
+  const parse = (v) => {
+    const withoutBuild = v.split('+')[0];
+    const dash = withoutBuild.indexOf('-');
+    const core = (dash === -1 ? withoutBuild : withoutBuild.slice(0, dash))
+      .split('.')
+      .map((n) => Number.parseInt(n, 10) || 0);
+    const pre = dash === -1 ? null : withoutBuild.slice(dash + 1).split('.');
+    return { core, pre };
+  };
+  const x = parse(a);
+  const y = parse(b);
+  for (let i = 0; i < Math.max(x.core.length, y.core.length); i++) {
+    const d = (x.core[i] ?? 0) - (y.core[i] ?? 0);
     if (d !== 0) return d;
   }
-  return (a.includes('-') ? 0 : 1) - (b.includes('-') ? 0 : 1);
+  if (x.pre === null && y.pre === null) return 0;
+  if (x.pre === null) return 1;
+  if (y.pre === null) return -1;
+  for (let i = 0; i < Math.max(x.pre.length, y.pre.length); i++) {
+    if (x.pre[i] === undefined) return -1;
+    if (y.pre[i] === undefined) return 1;
+    const nx = /^\d+$/.test(x.pre[i]) ? Number(x.pre[i]) : null;
+    const ny = /^\d+$/.test(y.pre[i]) ? Number(y.pre[i]) : null;
+    if (nx !== null && ny !== null) {
+      if (nx !== ny) return nx - ny;
+    } else if (nx !== null) {
+      return -1;
+    } else if (ny !== null) {
+      return 1;
+    } else if (x.pre[i] !== y.pre[i]) {
+      return x.pre[i] < y.pre[i] ? -1 : 1;
+    }
+  }
+  return 0;
 }
 
 /**

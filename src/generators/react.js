@@ -6,27 +6,29 @@
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { HEADER, claimOutput } from './header.js';
-import { tsType, projectsChildren } from './types.js';
+import { tsType, customEventType, projectsChildren } from './types.js';
+import { handlerName } from './bindings.js';
+import { elementClassIdent } from './handles.js';
 import { registerImport } from './imports.js';
 
-/**
- * Convert a custom event name to a React handler prop name.
- * 'arc-change' → 'onArcChange'
- * 'click' → 'onClick'
- */
-function eventToReactProp(eventName) {
-  return 'on' + eventName
-    .split('-')
-    .map((s) => s[0].toUpperCase() + s.slice(1))
-    .join('');
-}
+/** Standard React HTML attributes exposed on generated Props interfaces. */
+const REACT_HTML_ATTRS = [
+  ['className', 'string'],
+  ['style', 'React.CSSProperties'],
+  ['id', 'string'],
+  ['slot', 'string'],
+  ['role', 'string'],
+  ['title', 'string'],
+  ['tabIndex', 'number'],
+  ['hidden', 'boolean'],
+];
 
 /**
  * Generate a React wrapper .ts file for a component.
- * @param {import('./parser.js').ComponentMeta} meta
+ * @param {import('../parser.js').ComponentMeta} meta
  * @param {object} config - react config section
  * @param {string} root - project root
- * @returns {{ path: string, written: boolean }}
+ * @returns {{ path: string, written: boolean, priorVersion?: string|null }}
  */
 export function generateReact(meta, config, root) {
   const outDir = join(root, config.outDir, meta.tier);
@@ -39,65 +41,75 @@ export function generateReact(meta, config, root) {
   mkdirSync(outDir, { recursive: true });
 
   const prefix = config.prefix;
-  // Per-component register subpath ('arc-button' → '@arclux/arc-ui/button'):
-  // registers the element (guarded) and pulls in only this component's chain,
-  // instead of the root barrel which registers all components. Here the class
-  // is also a value — `elementClass` below — so this import survives on its own.
   const register = registerImport(meta, config);
 
-  // Compute events up front so the `EventName` type import can be omitted for
-  // components with no events — an unused type import fails `tsc` under
-  // `noUnusedLocals` (on by default in Vite's react-ts template).
-  const eventMap = buildEventMap(meta, prefix);
-  const hasEvents = Object.keys(eventMap).length > 0;
+  const eventEntries = buildEventEntries(meta, prefix);
+  const hasEvents = eventEntries.length > 0;
 
-  const lines = [HEADER, ''];
-  lines.push(`import React from 'react';`);
+  const alias = (name) => (name === meta.pascalName ? `Lit${name}` : name);
+  const reactIdent = meta.pascalName === 'React' ? 'ReactNS' : 'React';
+  const createCompIdent = alias('createComponent');
+  const eventNameIdent = alias('EventName');
+  const clsIdent = elementClassIdent(meta, new Set([reactIdent, createCompIdent, eventNameIdent]));
+
+  const lines = [HEADER];
+  if (config.useClient) lines.push("'use client';");
+  lines.push('');
+  lines.push(`import * as ${reactIdent} from 'react';`);
+  const litImports = [
+    createCompIdent === 'createComponent' ? 'createComponent' : `createComponent as ${createCompIdent}`,
+    ...(hasEvents ? [eventNameIdent === 'EventName' ? 'type EventName' : `type EventName as ${eventNameIdent}`] : []),
+  ];
+  lines.push(`import { ${litImports.join(', ')} } from '@lit/react';`);
   lines.push(
-    hasEvents
-      ? `import { createComponent, type EventName } from '@lit/react';`
-      : `import { createComponent } from '@lit/react';`
+    clsIdent === meta.className
+      ? `import { ${meta.className} } from '${register}';`
+      : `import { ${meta.className} as ${clsIdent} } from '${register}';`
   );
-  lines.push(`import { ${meta.className} } from '${register}';`);
   lines.push('');
 
   // Build props interface (exported for consumers)
+  const declared = new Set(meta.props.map((p) => p.name));
   lines.push(`export interface ${meta.pascalName}Props {`);
 
   for (const prop of meta.props) {
     lines.push(`  ${prop.name}?: ${tsType(prop)};`);
   }
 
-  // Always add className and children. Children for any declared slot, named or
-  // default: `createComponent` forwards them to the light DOM either way, so
-  // this interface is the only thing that would have said a component taking
-  // `<span slot="logo">` doesn't take children.
-  lines.push('  className?: string;');
-  if (projectsChildren(meta)) lines.push('  children?: React.ReactNode;');
-
-  // Add event handler props to interface
-  for (const [propName, eventName] of Object.entries(eventMap)) {
-    if (eventName.startsWith(prefix + '-')) {
-      lines.push(`  ${propName}?: (e: CustomEvent) => void;`);
-    } else {
-      lines.push(`  ${propName}?: (e: Event) => void;`);
+  for (const [name, type] of REACT_HTML_ATTRS) {
+    if (!declared.has(name)) {
+      const resolvedType = type.replace(/^React\./, `${reactIdent}.`);
+      lines.push(`  ${name}?: ${resolvedType};`);
+      declared.add(name);
     }
   }
+  if (projectsChildren(meta) && !declared.has('children')) {
+    lines.push(`  children?: ${reactIdent}.ReactNode;`);
+    declared.add('children');
+  }
+
+  for (const { propName, eventType } of eventEntries) {
+    if (!declared.has(propName)) {
+      lines.push(`  ${propName}?: (e: ${eventType}) => void;`);
+      declared.add(propName);
+    }
+  }
+  lines.push('  [key: `data-${string}`]: unknown;');
+  lines.push('  [key: `aria-${string}`]: unknown;');
 
   lines.push('}');
   lines.push('');
 
   // Build createComponent call
-  lines.push(`export const ${meta.pascalName} = createComponent({`);
+  lines.push(`export const ${meta.pascalName} = ${createCompIdent}({`);
   lines.push(`  tagName: '${meta.tag}',`);
-  lines.push(`  elementClass: ${meta.className},`);
-  lines.push(`  react: React,`);
+  lines.push(`  elementClass: ${clsIdent},`);
+  lines.push(`  react: ${reactIdent},`);
 
   if (hasEvents) {
     lines.push(`  events: {`);
-    for (const [propName, eventName] of Object.entries(eventMap)) {
-      const eventType = eventName.startsWith(prefix + '-') ? 'CustomEvent' : 'Event';
-      lines.push(`    ${propName}: '${eventName}' as EventName<${eventType}>,`);
+    for (const { propName, eventName, eventType } of eventEntries) {
+      lines.push(`    ${propName}: '${eventName}' as ${eventNameIdent}<${eventType}>,`);
     }
     lines.push(`  },`);
   }
@@ -110,16 +122,24 @@ export function generateReact(meta, config, root) {
 }
 
 /**
- * Build the event map for a component.
+ * Build the event mapping for `@lit/react` `createComponent`.
+ *
+ * Deliberately does NOT synthesize `onClick: 'click' as EventName<Event>`:
+ * `@lit/react` already inherits React's native `MouseEventHandler` for `onClick`
+ * (carrying `e.metaKey`, `e.clientX`, etc.), and mapping it as `EventName<Event>`
+ * downgrades that type to bare `Event`.
  */
-function buildEventMap(meta, prefix = 'arc') {
-  const eventMap = {};
-  for (const event of meta.events) {
-    eventMap[eventToReactProp(event)] = event;
+function buildEventEntries(meta, prefix = 'arc') {
+  const used = new Set(meta.props.map((p) => p.name));
+  const entries = [];
+  for (const eventName of meta.events) {
+    const propName = handlerName(eventName, used);
+    const hasCustomDetail =
+      eventName.startsWith(`${prefix}-`) ||
+      Boolean(meta.eventTypes?.[eventName]) ||
+      (meta.eventDetails?.[eventName]?.length ?? 0) > 0;
+    const eventType = hasCustomDetail ? customEventType(meta, eventName) : 'Event';
+    entries.push({ propName, eventName, eventType });
   }
-  // Add native click for button-like components
-  if (!meta.events.includes('click') && (meta.tag === prefix + '-button' || meta.template.includes('<button'))) {
-    eventMap.onClick = 'click';
-  }
-  return eventMap;
+  return entries;
 }

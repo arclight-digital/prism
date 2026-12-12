@@ -42,6 +42,16 @@ import { generateSvelte } from '../../src/generators/svelte.js';
 import { generateAngular } from '../../src/generators/angular.js';
 import { generateSolid } from '../../src/generators/solid.js';
 import { generatePreact } from '../../src/generators/preact.js';
+import { generateJSXTypes } from '../../src/generators/jsx-types.js';
+import { tsType } from '../../src/generators/types.js';
+import {
+  updateReactTierBarrel, updateReactRootBarrel,
+  updateVueTierBarrel, updateVueRootBarrel,
+  updateSvelteTierBarrel, updateSvelteRootBarrel,
+  updateAngularTierBarrel, updateAngularRootBarrel,
+  updateSolidTierBarrel, updateSolidRootBarrel,
+  updatePreactTierBarrel, updatePreactRootBarrel,
+} from '../../src/generators/barrel.js';
 
 const require = createRequire(import.meta.url);
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -51,42 +61,51 @@ const CORPUS = join(ROOT, 'test', 'fixtures', 'corpus');
 const FRAMEWORKS = {
   react: {
     generate: generateReact,
+    barrels: [updateReactTierBarrel, updateReactRootBarrel],
+    jsxTypes: true,
     needs: ['typescript', 'react', '@types/react', '@lit/react'],
     compilerOptions: { jsx: 'react-jsx' },
-    include: ['src/react/**/*.ts'],
+    include: ['src/react/**/*.ts', 'types/react-jsx.d.ts'],
   },
   preact: {
     generate: generatePreact,
+    barrels: [updatePreactTierBarrel, updatePreactRootBarrel],
+    jsxTypes: true,
     needs: ['typescript', 'preact'],
     compilerOptions: { jsx: 'react-jsx', jsxImportSource: 'preact' },
-    include: ['src/preact/**/*.tsx'],
+    include: ['src/preact/**/*.tsx', 'src/preact/**/*.ts', 'types/preact-jsx.d.ts'],
   },
   solid: {
     generate: generateSolid,
-    needs: ['typescript', 'solid-js'],
-    // What a Solid consumer's own tsconfig says, and the reason the
-    // IntrinsicElements augmentation has to name `solid-js/jsx-runtime`.
-    compilerOptions: { jsx: 'preserve', jsxImportSource: 'solid-js' },
-    include: ['src/solid/**/*.tsx'],
+    barrels: [updateSolidTierBarrel, updateSolidRootBarrel],
+    jsxTypes: true,
+    needs: ['typescript', 'solid-js', '@solidjs/web'],
+    // What a Solid 2 consumer's own tsconfig says, and the reason wrapper files
+    // must NOT re-declare `@solidjs/web` alongside `solid-jsx.d.ts`.
+    compilerOptions: { jsx: 'preserve', jsxImportSource: '@solidjs/web' },
+    include: ['src/solid/**/*.tsx', 'src/solid/**/*.ts', 'types/solid-jsx.d.ts'],
   },
   angular: {
     generate: generateAngular,
+    barrels: [updateAngularTierBarrel, updateAngularRootBarrel],
     needs: ['typescript', '@angular/core', '@angular/forms'],
     compilerOptions: { experimentalDecorators: true, useDefineForClassFields: false },
     include: ['src/angular/**/*.ts'],
   },
   vue: {
     generate: generateVue,
+    barrels: [updateVueTierBarrel, updateVueRootBarrel],
     needs: ['typescript', 'vue', 'vue-tsc'],
-    include: ['src/vue/**/*.vue'],
+    include: ['src/vue/**/*.vue', 'src/vue/**/*.ts'],
     // vue-tsc rather than tsc: the template is half the file, and the string
     // template ref the handle is bound through only exists in it.
     command: (dir, config) => ['vue-tsc', ['-p', join(dir, config)]],
   },
   svelte: {
     generate: generateSvelte,
+    barrels: [updateSvelteTierBarrel, updateSvelteRootBarrel],
     needs: ['typescript', 'svelte', 'svelte-check'],
-    include: ['src/svelte/**/*.svelte'],
+    include: ['src/svelte/**/*.svelte', 'src/svelte/**/*.ts'],
     command: (dir, config) => ['svelte-check', ['--tsconfig', join(dir, config), '--output', 'human']],
   },
 };
@@ -97,6 +116,7 @@ const BASE_OPTIONS = {
   moduleResolution: 'bundler',
   lib: ['ES2022', 'DOM'],
   strict: true,
+  exactOptionalPropertyTypes: true,
   noEmit: true,
   skipLibCheck: true,
   // Both are on in the starter template of at least one framework here, and
@@ -106,6 +126,63 @@ const BASE_OPTIONS = {
   types: [],
   paths: { '@arclux/arc-ui/*': ['./stubs/*'] },
 };
+
+/**
+ * Synthetic edge-case metas compiled alongside the corpus so generator edge
+ * cases (0-prop components, `on*` props, `children` prop, `className ===
+ * pascalName`, colliding component names like `Dynamic`) are always typechecked.
+ */
+function edgeCaseMetas() {
+  return [
+    {
+      tag: 'arc-divider',
+      className: 'ArcDivider',
+      pascalName: 'Divider',
+      tier: 'layout',
+      props: [],
+      css: '',
+      template: '<hr />',
+      slots: [],
+      slotsInMarkup: [],
+      hasDefaultSlot: false,
+      noDefaultSlot: true,
+      events: [],
+      eventDetails: {},
+      eventWrites: {},
+      eventTypes: {},
+      methods: [],
+      formAssociated: false,
+      interactivity: 'static',
+      hostDisplay: 'block',
+    },
+    {
+      tag: 'arc-dynamic',
+      className: 'Dynamic',
+      pascalName: 'Dynamic',
+      tier: 'content',
+      props: [
+        { name: 'onLabel', type: 'String', default: "'On'", reflect: false, values: [], docType: '', attribute: 'onlabel' },
+        { name: 'online', type: 'Boolean', default: 'false', reflect: false, values: [], docType: '', attribute: 'online' },
+        { name: 'el', type: 'String', default: '', reflect: false, values: [], docType: '', attribute: 'el' },
+        { name: 'detail', type: 'String', default: '', reflect: false, values: [], docType: '', attribute: 'detail' },
+      ],
+      css: '',
+      template: '<slot></slot>',
+      slots: [],
+      slotsInMarkup: [],
+      hasDefaultSlot: true,
+      noDefaultSlot: false,
+      events: ['arc-change'],
+      eventDetails: { 'arc-change': ['detail'] },
+      eventWrites: { 'arc-change': { detail: 'detail' } },
+      eventTypes: { 'arc-change': '{ detail: string }' },
+      methods: ['refresh'],
+      formAssociated: false,
+      interactivity: 'interactive',
+      hostDisplay: 'block',
+    },
+  ];
+}
 
 /** Every corpus component, parsed from its own source. */
 function corpusMetas() {
@@ -126,14 +203,6 @@ function corpusMetas() {
  */
 function writeStubs(dir, metas) {
   mkdirSync(join(dir, 'stubs'), { recursive: true });
-  const tsType = (prop) => (
-    prop.values?.length ? prop.values.map((v) => `'${v}'`).join(' | ')
-      : prop.type === 'Boolean' ? 'boolean'
-      : prop.type === 'Number' ? 'number'
-      : prop.type === 'Array' ? 'unknown[]'
-      : prop.type === 'Object' ? 'Record<string, unknown>'
-      : 'string'
-  );
   for (const meta of metas) {
     const members = [
       ...meta.props.map((p) => `  ${p.name}: ${tsType(p)};`),
@@ -199,7 +268,7 @@ function run(name, args) {
 }
 
 const only = process.argv.slice(2);
-const metas = corpusMetas();
+const metas = [...corpusMetas(), ...edgeCaseMetas()];
 
 // Inside the repo, not in a temp directory: every framework here resolves its
 // own package by walking up from the file being checked, and from /tmp there is
@@ -223,8 +292,17 @@ for (const [name, spec] of Object.entries(FRAMEWORKS)) {
     continue;
   }
 
+  const outDir = join(dir, 'src', name);
   for (const meta of metas) {
-    spec.generate(meta, { outDir: `src/${name}`, wcPackage: '@arclux/arc-ui', prefix: 'arc', barrels: false }, dir);
+    spec.generate(meta, { outDir: `src/${name}`, wcPackage: '@arclux/arc-ui', prefix: 'arc', barrels: true }, dir);
+    if (spec.barrels) {
+      const [updateTier, updateRoot] = spec.barrels;
+      updateTier(meta, outDir);
+      updateRoot(meta, outDir);
+    }
+  }
+  if (spec.jsxTypes) {
+    generateJSXTypes(metas, { outDir: 'types', prefix: 'arc', wcPackage: '@arclux/arc-ui', frameworks: [name] }, dir);
   }
 
   const config = `tsconfig.${name}.json`;
@@ -278,7 +356,7 @@ if (skipped.length > 0) {
     'Install the toolchains and run again — this job exists to be run, and a\n' +
     'skipped framework is a framework nothing compiled:\n\n' +
     '  npm install --no-save typescript@5 vue vue-tsc svelte svelte-check \\\n' +
-    '    solid-js preact react @types/react @lit/react @angular/core @angular/forms\n'
+    '    solid-js @solidjs/web preact react @types/react @lit/react @angular/core @angular/forms\n'
   );
 }
 

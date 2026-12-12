@@ -8,10 +8,11 @@
  */
 
 const RESERVED = new Set([
-  'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default', 'delete',
-  'do', 'else', 'enum', 'export', 'extends', 'false', 'finally', 'for', 'function', 'if',
-  'import', 'in', 'instanceof', 'new', 'null', 'return', 'super', 'switch', 'this', 'throw',
-  'true', 'try', 'typeof', 'var', 'void', 'while', 'with', 'yield', 'let', 'static', 'await',
+  'arguments', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger',
+  'default', 'delete', 'do', 'else', 'enum', 'eval', 'export', 'extends', 'false', 'finally',
+  'for', 'function', 'if', 'implements', 'import', 'in', 'instanceof', 'interface', 'let', 'new',
+  'null', 'package', 'private', 'protected', 'public', 'return', 'static', 'super', 'switch',
+  'this', 'throw', 'true', 'try', 'typeof', 'var', 'void', 'while', 'with', 'yield',
 ]);
 
 /**
@@ -24,8 +25,9 @@ const RESERVED = new Set([
  * @returns {string}
  */
 export function safeIdent(name, taken = new Set()) {
-  if (!RESERVED.has(name)) return name;
-  let candidate = `${name}Prop`;
+  if (!RESERVED.has(name) && !name.startsWith('$')) return name;
+  const base = name.startsWith('$') ? (name.replace(/^\$+/, '') || 'prop') : name;
+  let candidate = `${base}Prop`;
   while (taken.has(candidate)) candidate += '_';
   return candidate;
 }
@@ -60,7 +62,14 @@ export function mixedCaseProps(props) {
  * @returns {Map<string, string>} slot name → snippet prop identifier
  */
 export function slotSnippetNames(slots, props) {
-  const taken = new Set([...props.map((p) => p.name), 'children', 'rest']);
+  const locals = localNames(props);
+  const taken = new Set([
+    ...props.map((p) => p.name),
+    ...locals.values(),
+    'children',
+    'rest',
+    '__el',
+  ]);
   const out = new Map();
   for (const slot of slots) {
     // `icon-left` → `iconLeft`; anything else non-word is dropped the same way.
@@ -95,9 +104,9 @@ export const FRAMEWORK_RESERVED = {
   preact: ['key', 'ref', 'children', 'dangerouslySetInnerHTML'],
   svelte: ['children'],
   solid: ['ref', 'children'],
-  // Vue and Angular take nothing: slots and ng-content carry children, and
-  // neither framework reserves a prop name out of the component's own surface.
-  vue: [],
+  // Vue 3's VNode reconciler (`isReservedProp` in `@vue/shared`) intercepts
+  // `key`, `ref`, `ref_for`, `ref_key`, and `is` before props reach the component.
+  vue: ['key', 'ref', 'ref_for', 'ref_key', 'is'],
   angular: [],
 };
 
