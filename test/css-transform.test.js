@@ -435,4 +435,24 @@ describe('shadowToLight — challenger edge cases', () => {
     );
     expect(multiAnim).toContain('animation: arc-loader-spin 1s, arc-loader-spin 2s;');
   });
+
+  it('handles long identifiers/comments before ::slotted() in linear time without backtracking', () => {
+    const css = [
+      '.input-group__prefix--empty { display: none; }',
+      '.input-group__suffix--empty { display: none; }',
+      `/* ${'x'.repeat(200)} */`,
+      `.${'very-long-selector-token-'.repeat(8)}end { border-start-start-radius: 4px; }`,
+      'slot[name="prefix"]:not([disabled])::slotted(span) { color: red; }',
+      'slot:not(:has(.x))::slotted(*) { margin: 0; }',
+      '/* comment */slot[name="a]b"]::slotted(em) { font-style: normal; }',
+      '::slotted(span) { color: blue; }',
+    ].join('\n');
+    const start = Date.now();
+    const out = shadowToLight(css, 'arc-input');
+    expect(Date.now() - start).toBeLessThan(200);
+    expect(out).toContain('.arc-input span[slot="prefix"] { color: red; }');
+    expect(out).toContain('.arc-input * { margin: 0; }');
+    expect(out).toContain('.arc-input span { color: blue; }');
+    expect(out).toContain('/* comment */');
+  });
 });

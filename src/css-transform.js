@@ -246,13 +246,103 @@ function rewriteParts(css) {
   return out + css.slice(i);
 }
 
+function isIdentChar(ch) {
+  const c = ch.charCodeAt(0);
+  return (
+    (c >= 65 && c <= 90) ||  // A-Z
+    (c >= 97 && c <= 122) || // a-z
+    (c >= 48 && c <= 57) ||  // 0-9
+    c === 95 || c === 45     // _ or -
+  );
+}
+
+function isPseudoIdentChar(ch) {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 45; // a-zA-Z-
+}
+
+function isBackslashEscaped(str, idx, min) {
+  let slashes = 0;
+  for (let k = idx - 1; k >= min && str[k] === '\\'; k--) slashes++;
+  return (slashes & 1) === 1;
+}
+
 /**
- * Trailing compound selector that `::slotted()` hangs off — the slot's own
- * selector. Anchored at the end of the preceding text so it consumes whole
+ * Scan backwards from a closing delimiter at `end` (bounded below by `min`) to
+ * its matching opening delimiter, respecting quoted strings and escapes.
+ */
+function findMatchingOpenBackwards(str, end, min, openCh, closeCh) {
+  let depth = 1;
+  let j = end - 1;
+  while (j >= min) {
+    const ch = str[j];
+    if ((ch === '"' || ch === "'") && !isBackslashEscaped(str, j, min)) {
+      const q = ch;
+      j--;
+      while (j >= min && !(str[j] === q && !isBackslashEscaped(str, j, min))) j--;
+      if (j < min) return -1;
+      j--;
+      continue;
+    }
+    if (ch === closeCh && !isBackslashEscaped(str, j, min)) {
+      depth++;
+    } else if (ch === openCh && !isBackslashEscaped(str, j, min)) {
+      depth--;
+      if (depth === 0) return j;
+    }
+    j--;
+  }
+  return -1;
+}
+
+/**
+ * Start index of the trailing compound selector that `::slotted()` hangs off —
+ * the slot's own selector. Scans strictly backwards from `at` (bounded below by
+ * `min`) in O(compound.length) time with zero backtracking so long identifiers
+ * earlier in the stylesheet never trigger regex backtracking. Consumes whole
  * tokens: `.btn-slot` is eaten as one class, never sliced into `.btn-` + `slot`,
  * and functional pseudos like `slot:not([name])` are consumed intact.
  */
-const SLOT_COMPOUND_RE = /(?:[.#]?[\w-]+|\[[^\]]*\]|:[a-zA-Z-]+(?:\([^()]*\))?)*$/;
+function trailingSlotCompoundStart(css, min, at) {
+  let pos = at;
+  while (pos > min) {
+    const ch = css[pos - 1];
+    if (ch === ']') {
+      const open = findMatchingOpenBackwards(css, pos - 1, min, '[', ']');
+      if (open === -1) break;
+      pos = open;
+      continue;
+    }
+    if (ch === ')') {
+      const open = findMatchingOpenBackwards(css, pos - 1, min, '(', ')');
+      if (open === -1) break;
+      let k = open;
+      while (k > min && isPseudoIdentChar(css[k - 1])) k--;
+      if (k === open || k <= min || css[k - 1] !== ':') break;
+      if (k - 2 >= min && css[k - 2] === ':') break;
+      pos = k - 1;
+      continue;
+    }
+    if (isIdentChar(ch)) {
+      let k = pos;
+      let allPseudo = true;
+      while (k > min && isIdentChar(css[k - 1])) {
+        if (allPseudo && !isPseudoIdentChar(css[k - 1])) allPseudo = false;
+        k--;
+      }
+      if (k > min && (css[k - 1] === '.' || css[k - 1] === '#')) {
+        pos = k - 1;
+      } else if (k > min && allPseudo && css[k - 1] === ':' && !(k - 2 >= min && css[k - 2] === ':')) {
+        pos = k - 1;
+      } else {
+        pos = k;
+      }
+      continue;
+    }
+    break;
+  }
+  return pos;
+}
 
 /** `[name="x"]` / `[name=x]` inside a slot compound. */
 const SLOT_NAME_RE = /\[name=(['"]?)([^'"\]]+)\1\]/;
@@ -285,8 +375,8 @@ function rewriteSlotted(css) {
     if (parenEnd === -1) break;
 
     const sel = css.slice(at + TOKEN.length, parenEnd).trim();
-    const before = css.slice(i, at);
-    const compound = before.match(SLOT_COMPOUND_RE)[0];
+    const compoundStart = trailingSlotCompoundStart(css, i, at);
+    const compound = css.slice(compoundStart, at);
 
     const named = compound.match(SLOT_NAME_RE);
     let replacement;
@@ -297,7 +387,7 @@ function rewriteSlotted(css) {
       replacement = sel || '*';
     }
 
-    out += before.slice(0, before.length - compound.length) + replacement;
+    out += css.slice(i, compoundStart) + replacement;
     i = parenEnd + 1;
     at = i;
   }

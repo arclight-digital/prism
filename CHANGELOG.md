@@ -1,5 +1,16 @@
 # Changelog
 
+## 4.0.1 — 2026-12-16
+
+### Fixed
+
+- **CSS `::slotted()` catastrophic regex backtracking.** Replaced
+  `SLOT_COMPOUND_RE` in `src/css-transform.js` (whose nested `[.#]?[\w-]+`
+  inside `(...)*$` backtracked exponentially across long selectors, properties,
+  or comments preceding `::slotted(...)`) with a strictly linear backwards scan
+  (`trailingSlotCompoundStart`) that runs in `O(compound.length)` time
+  with balanced bracket/parenthesis and quote handling.
+
 ## 4.0.0 — 2026-12-12
 
 Full audit and hardening release across all six framework generators, the parser,
