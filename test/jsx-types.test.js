@@ -218,6 +218,7 @@ describe('generateJSXTypes — audit regressions', () => {
     expect(byFw.solid).toContain("Omit<MyUiBaseAttributes,");
     expect(byFw.solid).toContain("'prop:title'?: number;");
     expect(byFw.react).toContain("'onarc-change'?: (e: CustomEvent<{ value: string }>) => void;");
+    expect(byFw.preact).toContain("'onarc-change'?: (e: CustomEvent<{ value: string }>) => void;");
     // Tightened style type.
     expect(byFw.react).toContain('style?: string | Record<string, string | number>;');
   });

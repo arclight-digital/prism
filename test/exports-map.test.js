@@ -217,6 +217,36 @@ describe('generateExportsMap — audit regressions', () => {
     expect(result.sideEffectsFalse).toBe(true);
   });
 
+  it('allows sideEffects: false on wrapper packages when wcPackage owns sideEffects for registrations', () => {
+    const { section } = scaffold('vue', '.vue');
+    const pkgPath = join(tmpDir, 'packages', 'vue', 'package.json');
+    writeFileSync(pkgPath, `${JSON.stringify({ name: '@arclux/arc-ui-vue', sideEffects: false }, null, 2)}\n`);
+
+    const wcDir = join(tmpDir, 'packages', 'web-components');
+    mkdirSync(join(wcDir, 'src'), { recursive: true });
+    writeFileSync(
+      join(wcDir, 'package.json'),
+      `${JSON.stringify({ name: '@arclux/arc-ui', sideEffects: ['./src/**/*.register.js'] }, null, 2)}\n`,
+    );
+
+    const cfg = { ...config, components: 'packages/web-components/src' };
+    const result = generateExportsMap('vue', { ...section, wcPackage: '@arclux/arc-ui' }, cfg, tmpDir);
+    expect(result.sideEffectsFalse).toBe(false);
+
+    // Still warns when wcPackage itself marks sideEffects: false (or empty []).
+    writeFileSync(
+      join(wcDir, 'package.json'),
+      `${JSON.stringify({ name: '@arclux/arc-ui', sideEffects: false }, null, 2)}\n`,
+    );
+    expect(generateExportsMap('vue', { ...section, wcPackage: '@arclux/arc-ui' }, cfg, tmpDir).sideEffectsFalse).toBe(true);
+
+    writeFileSync(
+      join(wcDir, 'package.json'),
+      `${JSON.stringify({ name: '@arclux/arc-ui', sideEffects: [] }, null, 2)}\n`,
+    );
+    expect(generateExportsMap('vue', { ...section, wcPackage: '@arclux/arc-ui' }, cfg, tmpDir).sideEffectsFalse).toBe(true);
+  });
+
   it('omits missing barrel entries when barrels: false is configured', () => {
     const { section, read } = scaffold('solid', '.tsx');
     rmSync(join(tmpDir, 'packages', 'solid', 'src', 'index.ts'));

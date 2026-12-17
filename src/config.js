@@ -122,17 +122,23 @@ export function normalizeConfig(config) {
       throw new Error(`prism: config.bindings key "${tag}" is not a valid custom-element tag`);
     }
     if (typeof rule !== 'object' || rule === null || Array.isArray(rule)) {
-      throw new Error(`prism: config.bindings["${tag}"] must be an object, e.g. { exclude: ['label'] }`);
+      throw new Error(`prism: config.bindings["${tag}"] must be an object, e.g. { exclude: ['label'] } or { excludeEvents: ['arc-input'] }`);
     }
     for (const field of Object.keys(rule)) {
-      if (field !== 'exclude') {
+      if (field !== 'exclude' && field !== 'excludeEvents') {
         throw new Error(
-          `prism: config.bindings["${tag}"] has unknown field "${field}" — only "exclude" is supported`
+          `prism: config.bindings["${tag}"] has unknown field "${field}" — only "exclude" and "excludeEvents" are supported`
         );
       }
     }
-    if (!Array.isArray(rule.exclude) || rule.exclude.some((p) => typeof p !== 'string')) {
+    if (rule.exclude === undefined && rule.excludeEvents === undefined) {
+      throw new Error(`prism: config.bindings["${tag}"] must specify "exclude" and/or "excludeEvents"`);
+    }
+    if (rule.exclude !== undefined && (!Array.isArray(rule.exclude) || rule.exclude.some((p) => typeof p !== 'string'))) {
       throw new Error(`prism: config.bindings["${tag}"].exclude must be an array of prop names`);
+    }
+    if (rule.excludeEvents !== undefined && (!Array.isArray(rule.excludeEvents) || rule.excludeEvents.some((e) => typeof e !== 'string'))) {
+      throw new Error(`prism: config.bindings["${tag}"].excludeEvents must be an array of event names`);
     }
   }
 

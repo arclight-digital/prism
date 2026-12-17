@@ -122,7 +122,7 @@ export default {
 | `tiers` | `string[]` | *required* | Subdirectories of `components` to scan |
 | `ignore` | `string[]` | `[]` | Patterns to skip — bare filenames, `**/`-prefixed names, or directory globs |
 | `interactivity` | `Record<string, level>` | `{}` | Per-tag classification overrides — see [Interactivity](#interactivity-detection) |
-| `bindings` | `Record<string, { exclude }>` | `{}` | Per-tag opt-outs from derived two-way bindings — see [Two-way bindings](#two-way-bindings) |
+| `bindings` | `Record<string, { exclude?, excludeEvents? }>` | `{}` | Per-tag opt-outs from derived two-way bindings — see [Two-way bindings](#two-way-bindings) |
 | `acknowledge` | `Array<{ code, tag?, prop?, note? }>` | `[]` | Findings you've decided about, so `--strict` can pass — see [Acknowledging findings](#configacknowledge) |
 | `runtime` | `boolean \| { setup? }` | `false` | Resolve properties from the class by importing it — see [`config.runtime`](#configruntime) |
 | `propsFrom` | `(source, filePath) => Props[] \| undefined` | — | Resolve declarations prism's reader can't. Unnecessary with `runtime` — see [`config.propsFrom`](#configpropsfrom) |
@@ -206,10 +206,13 @@ bindings: {
   'arc-select': { exclude: ['label'] },
   // Echo: detail.value is the copied string; the button never changes it.
   'arc-copy-button': { exclude: ['value'] },
+  // Filter query: arc-input carries the live search string while arc-change
+  // commits the selected value — exclude the event rather than the prop.
+  'arc-combobox': { excludeEvents: ['arc-input'] },
 },
 ```
 
-`exclude` names props, not detail keys — the prop is what the binding would write.
+`exclude` names props, not detail keys — the prop is what the binding would write. `excludeEvents` skips specific events while keeping other events (such as `arc-change`) bound. Prism also blocks bindings automatically when an event's documented detail type provably disagrees with the prop's type (e.g. a `string` filter query against a `string[]` value) or when a prop is marked `derived: true`.
 
 Malformed entries throw at config load.
 
@@ -357,7 +360,7 @@ jsxTypes: {
 },
 ```
 
-A documented union stays a union, so a wrong enum value is a compile error — most of what the file is worth. The base attribute set is per framework: Solid 2 extends `@solidjs/web`'s `JSX.HTMLAttributes` and emits typed `prop:*` property bindings (Solid 2 removed `on:`, `attr:`, `bool:`, `use:`, and `classList`); Preact's `on${string}` stays loose because Preact lowercases handler names and can't reach dashed events from a prop; React takes `className` and `tabIndex`. Each element is typed under both its property and attribute spellings, since Lit *lowercases* names (`confirmLabel` &rarr; `confirmlabel`) and both forms work.
+A documented union stays a union, so a wrong enum value is a compile error — most of what the file is worth. The base attribute set is per framework: Solid 2 extends `@solidjs/web`'s `JSX.HTMLAttributes` and emits typed `prop:*` property bindings (Solid 2 removed `on:`, `attr:`, `bool:`, `use:`, and `classList`); both React 19 and Preact 10/11 emit per-event `'on<event>'` custom-event handlers alongside the `on${string}` fallback; React and Preact take `className` and `tabIndex`. Each element is typed under both its property and attribute spellings, since Lit *lowercases* names (`confirmLabel` &rarr; `confirmlabel`) and both forms work.
 
 `wcPackage` is the package name written into the activation instructions, inherited from the framework sections; it must be set explicitly when those sections name different packages or none is configured. If you already generate these files yourself, prism won't overwrite them — it reports `jsx-types-not-written` instead. Delete your copy once compared, and prism owns the path from the next run (or acknowledge the code to keep yours).
 

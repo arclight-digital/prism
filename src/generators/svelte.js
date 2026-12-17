@@ -125,10 +125,42 @@ export function generateSvelte(meta, config, root) {
   while (allBoundNames.has(restIdent)) restIdent = `_${restIdent}`;
   let elIdent = '__el';
   while (allBoundNames.has(elIdent) || elIdent === restIdent) elIdent = `_${elIdent}`;
+  let syncIdent = '__sync';
+  while (allBoundNames.has(syncIdent) || syncIdent === restIdent || syncIdent === elIdent) syncIdent = `_${syncIdent}`;
+
+  // Route props through independent per-prop `$effect` blocks whenever:
+  // - mixed-case (attribute lowercasing loses Lit's property name),
+  // - `$bindable()`, `derived: true`, `attribute: false`, negative flag, or no static default
+  //   (omitted `undefined` must not clobber constructor defaults or derived/uncontrolled state),
+  // - `Array` / `Object` (Svelte 5 SSR emits `[object Object]`, crashing Lit's JSON converter;
+  //   also avoids defaulting uncontrolled state like `FileUpload.files` back to `[]`),
+  // - non-HTML `Boolean` (Svelte 5 SSR emits `pill="false"`, which Lit reads as `true`),
+  // - `/^on/i` (Svelte 5 treats `on*` attributes as event listeners instead of properties).
+  const mixedSet = new Set(mixedCaseProps(meta.props).map((p) => p.name));
+  const viaProperty = meta.props.filter((p) => (
+    mixedSet.has(p.name) ||
+    boundProps.has(p.name) ||
+    p.derived === true ||
+    p.attribute === null ||
+    Boolean(p.negativeAttribute) ||
+    svelteDefault(p) === undefined ||
+    p.type === 'Array' ||
+    p.type === 'Object' ||
+    ((p.type === 'Boolean' || tsType(p) === 'boolean') && !HTML_BOOLEAN_ATTRS.has(p.name)) ||
+    /^on/i.test(p.name)
+  ));
+  const byProperty = new Set(viaProperty.map((p) => p.name));
 
   const destructured = [];
   for (const prop of meta.props) {
-    const init = boundProps.has(prop.name) ? '$bindable()' : svelteDefault(prop);
+    // Property-synced props take no concrete default (only `$bindable()` when
+    // two-way bound) so omitted props stay `undefined` and never overwrite
+    // constructor defaults, `derived: true` state, or uncontrolled arrays.
+    const init = boundProps.has(prop.name)
+      ? '$bindable()'
+      : byProperty.has(prop.name)
+        ? undefined
+        : svelteDefault(prop);
     const binding = renamed(prop.name)
       ? `${prop.name}: ${locals.get(prop.name)}`
       : prop.name;
@@ -144,36 +176,36 @@ export function generateSvelte(meta, config, root) {
 
   lines.push(`  let { ${destructured.join(', ')} }: Props = $props();`);
 
-  // Route props through `$effect` guarded by `!== undefined` whenever:
-  // - mixed-case (attribute lowercasing loses Lit's property name),
-  // - `$bindable()` or no static default (omitted `undefined` would clobber constructor default),
-  // - `Array` / `Object` (Svelte 5 SSR emits `[object Object]`, crashing Lit's JSON converter),
-  // - non-HTML `Boolean` (Svelte 5 SSR emits `pill="false"`, which Lit reads as `true`),
-  // - `/^on/i` (Svelte 5 treats `on*` attributes as event listeners instead of properties).
-  const mixedSet = new Set(mixedCaseProps(meta.props).map((p) => p.name));
-  const viaProperty = meta.props.filter((p) => (
-    mixedSet.has(p.name) ||
-    boundProps.has(p.name) ||
-    svelteDefault(p) === undefined ||
-    p.type === 'Array' ||
-    p.type === 'Object' ||
-    ((p.type === 'Boolean' || tsType(p) === 'boolean') && !HTML_BOOLEAN_ATTRS.has(p.name)) ||
-    /^on/i.test(p.name)
-  ));
   if (viaProperty.length > 0 || handle) {
     lines.push('');
     lines.push(`  let ${elIdent}: HTMLElement | undefined = $state();`);
   }
   if (viaProperty.length > 0) {
-    const targetIdent = allBoundNames.has('el') ? '__host' : 'el';
-    lines.push('  $effect(() => {');
-    lines.push(`    const ${targetIdent} = ${elIdent} as unknown as Record<string, unknown> | undefined;`);
-    lines.push(`    if (!${targetIdent}) return;`);
+    // One `$effect` per prop so updating one prop (e.g. `DateRangePicker`'s
+    // `start`/`end`) never re-writes unrelated props (`value`, `files`,
+    // `scrolled`), while tracking whether each prop was ever explicitly set so
+    // optional props (`prompt`, `maxLines`, `min`, `max`) can be cleared back
+    // to `undefined`.
+    lines.push(`  function ${syncIdent}(prop: string, get: () => unknown, reset?: unknown) {`);
+    lines.push('    let set = false;');
+    lines.push('    $effect(() => {');
+    lines.push('      const val = get();');
+    lines.push(`      const target = ${elIdent} as unknown as Record<string, unknown> | undefined;`);
+    lines.push('      if (!target) return;');
+    lines.push('      if (val !== undefined) {');
+    lines.push('        set = true;');
+    lines.push('        if (!Object.is(target[prop], val)) target[prop] = val;');
+    lines.push('      } else if (set) {');
+    lines.push('        set = false;');
+    lines.push('        target[prop] = reset;');
+    lines.push('      }');
+    lines.push('    });');
+    lines.push('  }');
     for (const prop of viaProperty) {
       const local = locals.get(prop.name);
-      lines.push(`    if (${local} !== undefined) ${targetIdent}.${prop.name} = ${local};`);
+      const resetArg = prop.negativeAttribute ? ', true' : '';
+      lines.push(`  ${syncIdent}('${prop.name}', () => ${local}${resetArg});`);
     }
-    lines.push('  });');
   }
 
   if (handle) {
@@ -195,7 +227,7 @@ export function generateSvelte(meta, config, root) {
   // Binding handlers.
   const handlers = new Map();
   if (bindings.size > 0) {
-    const used = new Set([...allBoundNames, restIdent, elIdent]);
+    const used = new Set([...allBoundNames, restIdent, elIdent, syncIdent]);
     const evParam = allBoundNames.has('e') ? '__e' : 'e';
     const detailLocal = allBoundNames.has('detail') ? '__detail' : 'detail';
     lines.push('');
@@ -221,10 +253,14 @@ export function generateSvelte(meta, config, root) {
   lines.push('</script>');
   lines.push('');
 
-  const byProperty = new Set(viaProperty.map((p) => p.name));
   const attrList = meta.props
     .filter((p) => !byProperty.has(p.name))
     .map((p) => (renamed(p.name) ? `${p.name}={${locals.get(p.name)}}` : `{${p.name}}`));
+  for (const prop of meta.props) {
+    if (prop.negativeAttribute) {
+      attrList.push(`${prop.negativeAttribute}={${locals.get(prop.name)} === false ? '' : undefined}`);
+    }
+  }
   if (viaProperty.length > 0 || handle) attrList.push(`bind:this={${elIdent}}`);
   const attrs = attrList.join(' ');
   const attrStr = attrs ? ` ${attrs} {...${restIdent}}` : ` {...${restIdent}}`;

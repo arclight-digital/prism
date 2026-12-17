@@ -809,9 +809,11 @@ function generateCatalogOutputs(metas, config, sink) {
         code: 'package-side-effects-false',
         message:
           `${framework}: ${relative(root, r.path)} sets "sideEffects": false, but generated ` +
-          'wrappers rely on bare side-effect imports to register custom elements. Bundlers may ' +
-          'tree-shake the registration and leave un-upgraded elements at runtime. Remove ' +
-          '"sideEffects": false or list the registration modules explicitly.',
+          'wrappers rely on bare side-effect imports to register custom elements and the web ' +
+          'components package could not be verified as declaring side effects. Bundlers may ' +
+          'tree-shake the registration and leave un-upgraded elements at runtime. Declare the ' +
+          'registration modules in the web components package\'s "sideEffects" array, or remove ' +
+          '"sideEffects": false from this wrapper package.',
         file: r.path,
         framework,
       });

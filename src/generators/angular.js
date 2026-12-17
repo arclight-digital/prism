@@ -23,6 +23,12 @@ import { formBinding } from './form-control.js';
 import { needsHandle, methodPhrase, handleName, elementClassIdent } from './handles.js';
 import { registerImport } from './imports.js';
 
+/** Whether a TS type string is a two-member nullable primitive (`T | null`). */
+function isNullablePrimitive(typeStr, base) {
+  const parts = typeStr.split('|').map((s) => s.trim());
+  return parts.length === 2 && parts.includes(base) && parts.includes('null');
+}
+
 /** Build the read-back expression for a CVA value. */
 function cvaReadBack(cva) {
   return cva.composite
@@ -147,15 +153,17 @@ export function generateAngular(meta, config, root) {
   const needsEl = meta.props.length > 0 || handle || Boolean(cva);
 
   const needsBoolTransform = meta.props.some((p) => propTypes.get(p.name) === 'boolean');
+  const needsNullableBoolTransform = meta.props.some((p) => isNullablePrimitive(propTypes.get(p.name), 'boolean'));
   const needsNumTransform = meta.props.some((p) => propTypes.get(p.name) === 'number');
+  const needsNullableNumTransform = meta.props.some((p) => isNullablePrimitive(propTypes.get(p.name), 'number'));
 
   // Alias any Angular symbol that collides with this component's class name.
   const alias = (name) => (name === meta.pascalName ? `Ng${name}` : name);
   const angularImports = ['Component'];
   if (needsEl) angularImports.push('ElementRef', 'inject');
   if (meta.props.length > 0) angularImports.push('Input');
-  if (needsBoolTransform) angularImports.push('booleanAttribute');
-  if (needsNumTransform) angularImports.push('numberAttribute');
+  if (needsBoolTransform || needsNullableBoolTransform) angularImports.push('booleanAttribute');
+  if (needsNumTransform || needsNullableNumTransform) angularImports.push('numberAttribute');
   if (boundProps.size > 0) angularImports.push('Output', 'EventEmitter');
   if (cva) angularImports.push('forwardRef');
 
@@ -191,11 +199,18 @@ export function generateAngular(meta, config, root) {
   lines.push('');
 
   // Top-level AOT-safe transform functions: accept bare HTML attributes under
-  // `strictTemplates` while leaving `undefined`/`null` untouched instead of
-  // coercing them to `false` or `NaN`.
+  // `strictTemplates` while leaving `undefined` untouched (and preserving
+  // explicit `null` on nullable inputs so consumers can clear bounds back to
+  // unbounded).
   if (needsBoolTransform) {
     lines.push(`function _booleanAttr(v: boolean | string | null | undefined): boolean | undefined {`);
     lines.push(`  return v == null ? undefined : ${ngName.get('booleanAttribute')}(v);`);
+    lines.push('}');
+  }
+  if (needsNullableBoolTransform) {
+    lines.push(`function _nullableBooleanAttr(v: boolean | string | null | undefined): boolean | null | undefined {`);
+    lines.push('  if (v === null) return null;');
+    lines.push(`  return v === undefined ? undefined : ${ngName.get('booleanAttribute')}(v);`);
     lines.push('}');
   }
   if (needsNumTransform) {
@@ -203,7 +218,15 @@ export function generateAngular(meta, config, root) {
     lines.push(`  return v == null || v === '' ? undefined : ${ngName.get('numberAttribute')}(v);`);
     lines.push('}');
   }
-  if (needsBoolTransform || needsNumTransform) lines.push('');
+  if (needsNullableNumTransform) {
+    lines.push(`function _nullableNumberAttr(v: number | string | null | undefined): number | null | undefined {`);
+    lines.push('  if (v === null) return null;');
+    lines.push(`  return v === undefined || v === '' ? undefined : ${ngName.get('numberAttribute')}(v);`);
+    lines.push('}');
+  }
+  if (needsBoolTransform || needsNullableBoolTransform || needsNumTransform || needsNullableNumTransform) {
+    lines.push('');
+  }
 
   const template = projectsChildren(meta) ? '<ng-content />' : '';
 
@@ -271,14 +294,20 @@ export function generateAngular(meta, config, root) {
   for (const prop of meta.props) {
     const type = propTypes.get(prop.name);
     const isBool = type === 'boolean';
+    const isNullableBool = isNullablePrimitive(type, 'boolean');
     const isNum = type === 'number';
+    const isNullableNum = isNullablePrimitive(type, 'number');
     const inputArg = isBool
       ? '{ transform: _booleanAttr }'
-      : isNum
-        ? '{ transform: _numberAttr }'
-        : '';
+      : isNullableBool
+        ? '{ transform: _nullableBooleanAttr }'
+        : isNum
+          ? '{ transform: _numberAttr }'
+          : isNullableNum
+            ? '{ transform: _nullableNumberAttr }'
+            : '';
     lines.push('');
-    if (isBool || isNum) {
+    if (isBool || isNullableBool || isNum || isNullableNum) {
       lines.push(`  @${ngName.get('Input')}(${inputArg}) set ${prop.name}(value: ${type} | undefined) {`);
       lines.push(`    if (value !== undefined) this._el.${prop.name} = value;`);
       lines.push(`  }`);

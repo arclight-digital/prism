@@ -455,4 +455,25 @@ describe('shadowToLight — challenger edge cases', () => {
     expect(out).toContain('.arc-input span { color: blue; }');
     expect(out).toContain('/* comment */');
   });
+
+  it('strips shadow-DOM universal resets and :where([popover]) without leaking into light-DOM CSS', () => {
+    const css = `
+      *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+      :where([popover]) { margin: 0; padding: 0; border: none; background: transparent; }
+      *, .keep { color: red; }
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after { animation-duration: 0.01ms !important; }
+        .card { transition: none; }
+      }
+      ::slotted(*) { flex: 1; }
+      .card { padding: 16px; }
+    `;
+    const out = shadowToLight(css, 'arc-card');
+    expect(out).not.toMatch(/\.arc-card \*\s*\{[^}]*margin:\s*0/);
+    expect(out).not.toContain(':where([popover])');
+    expect(out).toContain('.arc-card .keep { color: red; }');
+    expect(out).toContain('.arc-card .card { transition: none; }');
+    expect(out).toContain('.arc-card * { flex: 1; }');
+    expect(out).toContain('.arc-card .card { padding: 16px; }');
+  });
 });

@@ -185,11 +185,11 @@ describe('a component driven by its methods', () => {
     expect(output.react['arc-notice']).not.toContain('forwardRef');
   });
 
-  it('gives a component with no methods no handle at all', () => {
+  it('gives a component with no methods no handle in Svelte/Vue/Angular while Preact forwards ref everywhere', () => {
     expect(output.svelte['arc-badge']).not.toContain('export function element');
     expect(output.vue['arc-badge']).not.toContain('defineExpose');
     expect(output.angular['arc-badge']).not.toContain('get element()');
-    expect(output.preact['arc-badge']).not.toContain('forwardRef');
+    expect(output.preact['arc-badge']).toContain('forwardRef<ArcBadge, BadgeProps>');
   });
 });
 

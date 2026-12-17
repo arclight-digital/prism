@@ -16,24 +16,30 @@ function tagBase(tag, prefix) {
 }
 
 /**
- * Extract token and theme rules (`:root`, `html`, `[data-theme=…]`,
- * `[data-density=…]`, `@media (prefers-color-scheme: …)`, and `@layer` wrappers
- * containing them) from `baseCSS` with balanced braces so light/auto/density
- * themes and multi-`:root` blocks all survive into the standalone bundle.
+ * Extract token, layer, and theme rules (`@layer ...;` statements, `:root`,
+ * `html`, `[data-theme=…]`, `[data-density=…]`, theme/surface classes setting
+ * `--*` custom properties or `color-scheme`, and `@layer` / `@media` /
+ * `@supports` blocks containing them) from `baseCSS` with balanced braces so
+ * light/auto/density/fixed themes and progressive enhancements all survive into
+ * the standalone bundle while unrelated page resets (`body { margin: 0; }`) are
+ * left out.
  */
 function extractBaseTokensAndThemes(css) {
   const blocks = [];
   let i = 0;
 
-  const isThemeOrTokenPrelude = (prelude) => {
-    const clean = prelude.replace(/\/\*[\s\S]*?\*\//g, '').trim();
-    if (!clean) return false;
-    if (/^@media\b[\s\S]*prefers-color-scheme/i.test(clean)) return true;
-    if (/^@layer\b/i.test(clean)) return true;
-    return clean.split(',').some((sel) => {
+  const isThemeOrTokenPrelude = (cleanPrelude) => {
+    if (!cleanPrelude) return false;
+    if (/^@media\b[\s\S]*prefers-color-scheme/i.test(cleanPrelude)) return true;
+    return cleanPrelude.split(',').some((sel) => {
       const s = sel.trim();
       return /^(?::root|html)(?![\w-])/i.test(s) || /^\[data-(?:theme|density|mode|contrast)/i.test(s);
     });
+  };
+
+  const definesTokensOrColorScheme = (body) => {
+    const clean = body.replace(/\/\*[\s\S]*?\*\//g, '');
+    return /(?:^|[;{\s])--[A-Za-z0-9_-]+\s*:/.test(clean) || /(?:^|[;{\s])color-scheme\s*:/.test(clean);
   };
 
   while (i < css.length) {
@@ -70,7 +76,13 @@ function extractBaseTokensAndThemes(css) {
       if (ch === '{') { preludeEnd = i; i++; break; }
       i++;
     }
-    if (semiEnd !== -1 || preludeEnd === -1) continue;
+    if (semiEnd !== -1) {
+      const stmt = css.slice(start, semiEnd + 1).trim();
+      const cleanStmt = stmt.replace(/\/\*[\s\S]*?\*\//g, '').trim();
+      if (/^@layer\b/i.test(cleanStmt)) blocks.push(stmt);
+      continue;
+    }
+    if (preludeEnd === -1) continue;
 
     // Balance to matching closing brace
     let depth = 1;
@@ -94,16 +106,17 @@ function extractBaseTokensAndThemes(css) {
     }
 
     const prelude = css.slice(start, preludeEnd);
+    const cleanPrelude = prelude.replace(/\/\*[\s\S]*?\*\//g, '').trim();
     const fullBlock = css.slice(start, i).trim();
-    if (isThemeOrTokenPrelude(prelude)) {
-      // If this is an @layer wrapper, keep it only if it contains token/theme rules
-      if (/^@layer\b/i.test(prelude.replace(/\/\*[\s\S]*?\*\//g, '').trim())) {
-        const inner = css.slice(preludeEnd + 1, i - 1);
-        const innerExtracted = extractBaseTokensAndThemes(inner);
-        if (innerExtracted) blocks.push(`${prelude.trim()} {\n${innerExtracted}\n}`);
-      } else {
-        blocks.push(fullBlock);
-      }
+    const inner = css.slice(preludeEnd + 1, i - 1);
+
+    if (/^@media\b[\s\S]*prefers-color-scheme/i.test(cleanPrelude)) {
+      blocks.push(fullBlock);
+    } else if (/^@(?:layer|media|supports)\b/i.test(cleanPrelude)) {
+      const innerExtracted = extractBaseTokensAndThemes(inner);
+      if (innerExtracted) blocks.push(`${prelude.trim()} {\n${innerExtracted}\n}`);
+    } else if (isThemeOrTokenPrelude(cleanPrelude) || definesTokensOrColorScheme(inner)) {
+      blocks.push(fullBlock);
     }
   }
 

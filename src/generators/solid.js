@@ -166,10 +166,14 @@ export function generateSolid(meta, config, root) {
   // the client.
   const ssrAttrs = [];
   for (const prop of meta.props) {
+    if (prop.name === 'children' || prop.name === 'ref') continue;
+    if (prop.negativeAttribute && SAFE_SSR_ATTR.test(prop.negativeAttribute)) {
+      ssrAttrs.push(`${prop.negativeAttribute}={props.${prop.name} === false || undefined}`);
+      continue;
+    }
     const attr = prop.attribute === undefined ? prop.name.toLowerCase() : prop.attribute;
     const isComplex = prop.type === 'Array' || prop.type === 'Object';
     if (isComplex || !attr || !SAFE_SSR_ATTR.test(attr)) continue;
-    if (prop.name === 'children' || prop.name === 'ref') continue;
     ssrAttrs.push(`${attr}={props.${prop.name}}`);
   }
   const ssrAttrStr = ssrAttrs.length > 0 ? ` ${ssrAttrs.join(' ')}` : '';

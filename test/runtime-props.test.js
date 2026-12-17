@@ -493,12 +493,15 @@ describe('defaults read off a constructed instance', () => {
       );
       const propsLine = out.split('\n').find((l) => l.includes('= $props();')) ?? '';
       expect(propsLine).toMatch(/density = 'comfortable'/);
-      expect(propsLine).toMatch(/striped = true/);
-      expect(propsLine).toMatch(/columns = \[\]/);
+      // Property-synced props (non-HTML booleans, arrays, unstable defaults)
+      // omit concrete defaults so omitted props never clobber element state.
+      expect(propsLine).not.toMatch(/striped = /);
+      expect(propsLine).not.toMatch(/columns = /);
       expect(propsLine).not.toMatch(/month = /);
-      // Unstable/defaultless props are routed through a guarded $effect so
-      // omitting them never clobbers the element's own computed default.
-      expect(out).toContain('if (month !== undefined) el.month = month;');
+      // Each property-synced prop gets its own independent `$effect` via `__sync`.
+      expect(out).toContain("__sync('striped', () => striped);");
+      expect(out).toContain("__sync('columns', () => columns);");
+      expect(out).toContain("__sync('month', () => month);");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -585,6 +588,48 @@ describe('observedAttributes extras and writable prototype accessors', () => {
       });
       expect(meta.extraAttributes).toEqual(['no-border', 'no-padding']);
       expect(meta.props.map((p) => p.name)).toContain('value');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('captures negativeAttribute and derived metadata from declaration.arc, direct fields, and observedAttributes fallback', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'prism-rt-flags-'));
+    try {
+      const modPath = join(dir, 'card.js');
+      writeFileSync(modPath, `
+        import { LitElement, html } from 'lit';
+        export class ArcFlagCard extends LitElement {
+          static properties = {
+            border: { type: Boolean, reflect: true, arc: { kind: 'flag', default: true, negative: 'no-border', derived: false } },
+            padding: { type: Boolean, reflect: true },
+            scrolled: { type: Boolean, reflect: true, arc: { kind: 'flag', default: false, derived: true } },
+            stuck: { type: Boolean, reflect: true, derived: true },
+          };
+          static get observedAttributes() {
+            return [...super.observedAttributes, 'no-border', 'no-padding'];
+          }
+          constructor() {
+            super();
+            this.border = true;
+            this.padding = true;
+            this.scrolled = false;
+            this.stuck = false;
+          }
+          render() { return html\`<slot></slot>\`; }
+        }
+        customElements.define('arc-flag-card', ArcFlagCard);
+      `);
+      const rt = await resolveRuntimeProps([modPath], {}, () => {});
+      const meta = parseComponent(readFileSync(modPath, 'utf-8'), modPath, 'arc', {}, [], {
+        runtime: rt.get(modPath),
+      });
+      const byName = new Map(meta.props.map((p) => [p.name, p]));
+      expect(byName.get('border').negativeAttribute).toBe('no-border');
+      expect(byName.get('padding').negativeAttribute).toBe('no-padding');
+      expect(byName.get('scrolled').derived).toBe(true);
+      expect(byName.get('stuck').derived).toBe(true);
+      expect(byName.get('border').derived).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

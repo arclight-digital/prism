@@ -1,5 +1,79 @@
 # Changelog
 
+## 4.0.2 — 2026-12-17
+
+Post-v5.0 audit pass across CSS bundling, light-DOM transforms, two-way bindings,
+SSR attributes, and all six framework generators.
+
+### Fixed
+
+- **CSS bundle base extraction (`src/generators/css.js`).** Preserved `@layer`
+  statement declarations, base `.theme-fixed-dark` / `.theme-fixed-light`
+  blocks (and any rule setting `--*` custom properties or `color-scheme`),
+  `@supports (color: oklch(...))`, and `@media (pointer: coarse)` blocks inside
+  `arc-ui.css` / standalone base CSS while still stripping unrelated page resets.
+- **Shadow-DOM universal reset stripping (`src/css-transform.js`).** Stripped
+  shadow-root `*, *::before, *::after` and `:where([popover])` reset rules
+  before light-DOM scoping so component stylesheets no longer emit
+  `.arc-<name> * { margin: 0; padding: 0; }` or `.arc-<name> :where([popover])`
+  and wipe consumer child spacing (while preserving `::slotted(*)` rules).
+- **Spurious two-way bindings on non-value events (`src/config.js`,
+  `src/generators/bindings.js`, `src/generators/form-control.js`).** Added
+  `config.bindings[tag].excludeEvents` for event-scoped opt-outs (e.g.
+  `arc-combobox` filter queries on `arc-input`), automatically blocked bindings
+  when a documented event detail key type provably disagrees with the target
+  prop's type (e.g. `arc-input` `{ value: string }` vs `value: string[]` on
+  `arc-multi-select` / `arc-tag-input`), skipped `derived: true` props from
+  two-way bindings, and applied the same guards to Angular CVA `liveInputEvent`.
+- **Vue 3 `withDefaults` clobbering and boolean-union casting
+  (`src/generators/vue.js`).** Stopped emitting concrete defaults in
+  `withDefaults` so custom elements own their constructor defaults and Vue's
+  `patchProps` never overwrites uncontrolled form controls (`value`, `checked`,
+  `files`) or compound setters (`<DateRangePicker start="..." end="..." />`) on
+  mount or sibling prop updates. Defaulted every prop whose runtime type can
+  include `Boolean` (including unions like `boolean | null`, `boolean | number`,
+  and JSON data unions) to `undefined` (with `| undefined` in `defineProps` for
+  `exactOptionalPropertyTypes: true`) so Vue 3 never coerces omitted props to
+  `false`.
+- **Svelte 5 per-prop `$effect` reactivity and derived/uncontrolled state
+  (`src/generators/svelte.js`).** Replaced the single shared `$effect` with
+  independent per-prop `$effect` blocks (`__sync`) using `Object.is` guards and
+  applied-state tracking so updating one prop (e.g. `DateRangePicker`
+  `bind:start` / `bind:end`) never re-writes stale sibling props (`value`,
+  `files`, `scrolled`, `stuck`), omitted property-synced/derived/array props
+  keep no concrete defaults in `$props()`, and optional props (`prompt`,
+  `maxLines`, `contained`, `min`, `max`) can be cleared back to `undefined`.
+- **Wrapper `sideEffects` verification for barrel tree-shaking
+  (`src/generators/exports-map.js`, `src/cli.js`).** Verified `wcPackage`'s own
+  `package.json#sideEffects` before emitting `package-side-effects-false`, so
+  wrapper packages can safely set `"sideEffects": false` for full barrel
+  tree-shaking whenever the underlying web-components package marks its
+  registration modules side-effectful.
+- **Negative boolean flags (`no-*`) and kebab-case attributes on SSR
+  (`src/runtime-props.js`, `src/parser.js`, `src/inherit.js`,
+  `src/generators/{solid,vue,svelte,preact}.js`).** Extracted `negativeAttribute`
+  and `derived` metadata from runtime property declarations (`declaration.negative`,
+  `declaration.arc.negative`, `declaration.derived`, `declaration.arc.derived`,
+  and `observedAttributes` `no-<attr>` fallback), source declarations, and
+  inheritance; emitted `no-*` attributes on SSR when a default-true flag is
+  `false` across Solid 2, Vue 3, Svelte 5, and Preact; and mapped camelCase
+  props to their real `prop.attribute` names on Vue 3 and Preact SSR.
+- **Preact `null`/`undefined` coercion, universal `ref` forwarding, and
+  `preact-jsx.d.ts` events (`src/generators/preact.js`,
+  `src/generators/jsx-types.js`).** Filtered `undefined` and `null` out of
+  `h()` host props and synced component properties directly inside
+  `useLayoutEffect` (preventing Preact's `setProperty` from coercing
+  `null`/`undefined` to `""` and activating bare-attribute defaults), wrapped
+  all Preact wrappers in `forwardRef` so `ref` works on every component, and
+  emitted typed `'on<event>'` custom-event entries in `preact-jsx.d.ts`.
+- **Angular CVA range-slider reset and nullable numeric/boolean inputs
+  (`src/generators/form-control.js`, `src/generators/angular.js`).** Reset
+  composite numeric `low`/`high` CVA controls to live `this._el.min` /
+  `this._el.max` when those bounds are declared instead of hardcoded `0`/`100`,
+  and added `_nullableNumberAttr` / `_nullableBooleanAttr` transforms so
+  `number | null` and `boolean | null` `@Input()` setters preserve explicit
+  `null` while still accepting string/bare attributes under `strictTemplates`.
+
 ## 4.0.1 — 2026-12-16
 
 ### Fixed

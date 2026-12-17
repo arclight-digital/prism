@@ -17,6 +17,10 @@
  * @property {string|null} attribute - the attribute this property is reflected
  *   from, which is Lit's own lowercasing of the name unless `attribute:` says
  *   otherwise, and null for `attribute: false`
+ * @property {string} [negativeAttribute] - optional negative boolean attribute
+ *   for a default-true flag (e.g. `no-border` for `border`)
+ * @property {boolean} [derived] - true when the property is component-owned
+ *   derived state (e.g. `scrolled`, `stuck`) rather than consumer-controlled
  */
 
 /**
@@ -525,6 +529,10 @@ function normalizeHookProps(returned, filePath, warn, tag) {
       attribute: entry.attribute === false ? null
         : typeof entry.attribute === 'string' ? entry.attribute
           : entry.name.toLowerCase(),
+      ...(typeof entry.negativeAttribute === 'string' && VALID_ATTR_NAME.test(entry.negativeAttribute)
+        ? { negativeAttribute: entry.negativeAttribute }
+        : {}),
+      ...(entry.derived === true ? { derived: true } : {}),
     });
   }
   return out;
@@ -783,6 +791,10 @@ function parseDecoratorProps(source, props) {
 function makeProp(name, config) {
   const typeMatch = config.match(/\btype\s*:\s*(\w+)/);
   const reflectMatch = config.match(/\breflect\s*:\s*(true|false)/);
+  const derivedMatch = /\bderived\s*:\s*true\b/.test(config);
+  const negMatch = config.match(/\bnegative\s*:\s*('[^']*'|"[^"]*")/);
+  const negRaw = negMatch ? negMatch[1].slice(1, -1) : null;
+  const negativeAttribute = negRaw && VALID_ATTR_NAME.test(negRaw) ? negRaw : null;
   return {
     name,
     type: typeMatch ? typeMatch[1] : 'String',
@@ -791,6 +803,8 @@ function makeProp(name, config) {
     values: [],
     docType: '',
     attribute: attributeName(name, config),
+    ...(negativeAttribute ? { negativeAttribute } : {}),
+    ...(derivedMatch ? { derived: true } : {}),
   };
 }
 

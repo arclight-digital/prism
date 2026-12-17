@@ -273,11 +273,25 @@ describe('normalizeConfig — binding overrides', () => {
       .toThrow(/unknown field "exclud"/);
   });
 
-  it('throws when exclude is missing or not a string array', () => {
+  it('accepts excludeEvents alone or alongside exclude', () => {
+    const cfg = normalizeConfig({
+      ...base(),
+      bindings: {
+        'arc-multi-select': { excludeEvents: ['arc-input'] },
+        'arc-combobox': { exclude: ['label'], excludeEvents: ['arc-input'] },
+      },
+    });
+    expect(cfg.bindings['arc-multi-select'].excludeEvents).toEqual(['arc-input']);
+    expect(cfg.bindings['arc-combobox']).toEqual({ exclude: ['label'], excludeEvents: ['arc-input'] });
+  });
+
+  it('throws when neither exclude nor excludeEvents is provided, or either is not a string array', () => {
     expect(() => normalizeConfig({ ...base(), bindings: { 'arc-select': {} } }))
-      .toThrow(/must be an array of prop names/);
+      .toThrow(/must specify "exclude" and\/or "excludeEvents"/);
     expect(() => normalizeConfig({ ...base(), bindings: { 'arc-select': { exclude: 'label' } } }))
       .toThrow(/must be an array of prop names/);
+    expect(() => normalizeConfig({ ...base(), bindings: { 'arc-select': { excludeEvents: 'arc-input' } } }))
+      .toThrow(/must be an array of event names/);
     expect(() => normalizeConfig({ ...base(), bindings: { 'arc-select': { exclude: [1] } } }))
       .toThrow(/must be an array of prop names/);
   });

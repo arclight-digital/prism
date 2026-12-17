@@ -237,6 +237,61 @@ describe('the emitted Angular accessor', () => {
     expect(out).toContain('this._onChangeFn({ low: this._el.low, high: this._el.high });');
   });
 
+  it('resets composite range sliders to live this._el.min / this._el.max bounds when declared', () => {
+    const body = `
+      static properties = {
+        min: { type: Number },
+        max: { type: Number },
+        low: { type: Number },
+        high: { type: Number },
+      };
+      constructor() { super(); this.min = 0; this.max = 100; this.low = 0; this.high = 100; }
+      _c() { this.dispatchEvent(new CustomEvent('arc-change', { detail: { low: this.low, high: this.high } })); }
+    `;
+    const out = generate(
+      parse('arc-range-slider', 'ArcRangeSlider', body),
+      cfg({ formValue: { 'arc-range-slider': ['low', 'high'] } })
+    );
+    expect(out).toContain('const next = value ?? { low: this._el.min, high: this._el.max };');
+    expect(out).toContain('this._el.low = next.low ?? this._el.min;');
+    expect(out).toContain('this._el.high = next.high ?? this._el.max;');
+  });
+
+  it('does not wire liveInputEvent when excluded via excludeEvents or detail type mismatches target prop', () => {
+    const body = `
+      /**
+       * @prop {string[]} value - selected values
+       * @fires {CustomEvent<{ value: string }>} arc-input - filter query
+       * @fires {CustomEvent<{ value: string[] }>} arc-change - committed selection
+       */
+      static properties = { value: { type: Array } };
+      constructor() { super(); this.value = []; }
+      _i(q) { this.dispatchEvent(new CustomEvent('arc-input', { detail: { value: q } })); }
+      _c() { this.dispatchEvent(new CustomEvent('arc-change', { detail: { value: this.value } })); }
+    `;
+    const meta = parse('arc-multi-select', 'ArcMultiSelect', body);
+    const binding = formBinding(meta, cfg());
+    expect(binding.event).toBe('arc-change');
+    expect(binding.liveEvent).toBeNull();
+
+    // Also respects explicit bindings.excludeEvents even when types match.
+    const comboBody = `
+      /**
+       * @prop {string} value - selected value
+       * @fires {CustomEvent<{ value: string }>} arc-input - filter query
+       * @fires {CustomEvent<{ value: string }>} arc-change - committed selection
+       */
+      static properties = { value: { type: String } };
+      constructor() { super(); this.value = ''; }
+      _i(q) { this.dispatchEvent(new CustomEvent('arc-input', { detail: { value: q } })); }
+      _c() { this.dispatchEvent(new CustomEvent('arc-change', { detail: { value: this.value } })); }
+    `;
+    const combo = parse('arc-combobox', 'ArcCombobox', comboBody);
+    const excluded = formBinding(combo, cfg({ bindings: { 'arc-combobox': { excludeEvents: ['arc-input'] } } }));
+    expect(excluded.event).toBe('arc-change');
+    expect(excluded.liveEvent).toBeNull();
+  });
+
   it('omits setDisabledState where the element has no disabled property', () => {
     const body = `
       static properties = { value: { type: String } };

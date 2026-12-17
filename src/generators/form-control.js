@@ -10,7 +10,7 @@
  */
 
 import { tsType, typedDefault, quoteSingle } from './types.js';
-import { deriveBindings } from './bindings.js';
+import { deriveBindings, isDetailTypeIncompatible } from './bindings.js';
 
 /**
  * The property a form binds to, when nothing says otherwise.
@@ -28,9 +28,24 @@ const DEFAULT_VALUE_PROPS = ['checked', 'value'];
  * empty value (`''`, `false`, `0`, `[]`, `{}`). Returns null when the type
  * admits no nameable empty value (a specific object shape with no default).
  */
-function emptyValue(prop) {
+function emptyValue(prop, declared = null, composite = false) {
   const type = tsType(prop);
   const declaredDefault = typedDefault(prop);
+
+  // For composite numeric range controls (`low`/`high`) that declare `min`/`max`,
+  // read the live element bounds on form reset rather than hardcoding `0`/`100`
+  // so custom ranges (e.g. `200..500`) do not collapse on `formControl.reset()`.
+  if (composite && type === 'number' && declared) {
+    const boundName = prop.name === 'low' ? 'min' : prop.name === 'high' ? 'max' : null;
+    const boundProp = boundName ? declared.get(boundName) : null;
+    if (boundProp) {
+      const boundType = tsType(boundProp);
+      if (boundType === 'number') return `this._el.${boundName}`;
+      if (boundType.split('|').map((s) => s.trim()).includes('number')) {
+        return `this._el.${boundName} ?? ${declaredDefault ?? '0'}`;
+      }
+    }
+  }
 
   if (declaredDefault !== undefined) return declaredDefault;
   if (!prop.docType && prop.values?.length > 0) return quoteSingle(prop.values[0]);
@@ -69,13 +84,22 @@ function commitEvent(meta, config, targetProps) {
  * fire both so Angular reactive forms update `form.value` and validators live
  * instead of staying stale until blur.
  */
-function liveInputEvent(meta, prefix, primaryEvent, targetProps) {
+function liveInputEvent(meta, config, prefix, primaryEvent, targetProps, declared) {
   if (targetProps.length === 1 && targetProps[0] === 'checked') return null;
   const conventional = `${prefix}-input`;
-  if (conventional !== primaryEvent && meta.events.includes(conventional)) {
-    return conventional;
+  if (conventional === primaryEvent || !meta.events.includes(conventional)) return null;
+  const excludedEvents = config.bindings?.[meta.tag]?.excludeEvents ?? [];
+  if (excludedEvents.includes(conventional)) return null;
+  const eventTypeStr = meta.eventTypes?.[conventional];
+  if (eventTypeStr) {
+    const writes = meta.eventWrites?.[conventional] ?? {};
+    for (const name of targetProps) {
+      const prop = declared.get(name);
+      const detailKey = Object.entries(writes).find(([, p]) => p === name)?.[0] ?? name;
+      if (prop && isDetailTypeIncompatible(prop, eventTypeStr, detailKey)) return null;
+    }
   }
-  return null;
+  return conventional;
 }
 
 /**
@@ -134,14 +158,14 @@ export function formBinding(meta, config = {}) {
     };
   }
 
-  const liveEvent = liveInputEvent(meta, prefix, event, names);
+  const liveEvent = liveInputEvent(meta, config, prefix, event, names, declared);
 
+  const composite = names.length > 1;
   const parts = names.map((name) => {
     const prop = declared.get(name);
-    return { name, type: tsType(prop), empty: emptyValue(prop) };
+    return { name, type: tsType(prop), empty: emptyValue(prop, declared, composite) };
   });
 
-  const composite = parts.length > 1;
   const type = composite
     ? `{ ${parts.map((p) => `${p.name}: ${p.type}`).join('; ')} }`
     : parts[0].type;

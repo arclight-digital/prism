@@ -8,9 +8,9 @@
  * The base attribute set is per framework, and that is where the content is:
  * one shared shape would type `className` for Solid (where it does nothing)
  * and miss Solid 2's `prop:` property bindings and `HTMLAttributes` `class`
- * array/object form. Preact's `on${string}` stays loose because Preact
- * lowercases handler names, so a dashed event isn't reachable from a plain
- * prop at all.
+ * array/object form. Both React 19 and Preact 10/11 pass lowercase-prefixed
+ * custom events (`onarc-change`) through to `addEventListener` verbatim, so
+ * both get per-event typed handlers alongside the `on${string}` fallback.
  *
  * The activation instruction written into each file's header is load-bearing:
  * a tsconfig `types` entry and a `/// <reference types=…>` both look right and
@@ -62,8 +62,8 @@ const TARGETS = {
     module: 'preact',
     label: 'Preact 10/11',
     /* Preact sets a DOM property when one exists and falls back to an attribute,
-       so both spellings of class and tabindex are real. `on${string}` is
-       deliberately loose — see the note at the top of this file. */
+       so both spellings of class and tabindex are real. Lowercase-prefixed
+       custom events (`onarc-*`) attach verbatim via `addEventListener`. */
     base: [
       '  children?: unknown;',
       '  key?: string | number | null;',
@@ -186,7 +186,7 @@ function elementMembers(meta, framework, indent) {
   // hyphenated Lit events are bound via `ref` + `addEventListener` or wrappers.)
   for (const ev of meta.events ?? []) {
     const evType = customEventType(meta, ev);
-    if (framework === 'react') {
+    if (framework === 'react' || framework === 'preact') {
       const k = `on${ev}`;
       if (!seen.has(k)) {
         seen.add(k);

@@ -18,6 +18,12 @@
 export function shadowToLight(css, tag, opts = {}) {
   let result = css;
 
+  // --- Strip Shadow-DOM-only universal resets (`*, *::before, *::after` and
+  // `:where([popover])`) BEFORE `rewriteSlotted` so legitimate `::slotted(*)`
+  // rules survive while inlined shadow-root resets never leak into light DOM
+  // as `.arc-<tag> * { margin: 0; padding: 0; }` at (0,1,0) specificity. ---
+  result = stripShadowResets(result);
+
   // --- ::slotted(<compound>) → light-DOM equivalent ---
   // Runs first so a preceding `:host(...)` compound is still handled below.
   result = rewriteSlotted(result);
@@ -41,6 +47,132 @@ export function shadowToLight(css, tag, opts = {}) {
   }
 
   return result;
+}
+
+/** Shadow-DOM-only reset selectors that must not be scoped into light DOM. */
+const SHADOW_RESET_SEL_RE = /^(?:\*(?::?:(?:before|after))?|:where\(\s*\[popover\]\s*\))$/i;
+
+/**
+ * Strip Shadow-DOM universal reset selectors (`*`, `*::before`, `*::after`,
+ * `:where([popover])`) before `::slotted()` rewriting and scoping. Drops a
+ * rule entirely when every selector in its list is a reset; trims only the
+ * reset selectors when mixed with real component selectors.
+ */
+function stripShadowResets(css) {
+  let out = '';
+  let i = 0;
+
+  while (i < css.length) {
+    const start = i;
+    // Copy leading whitespace/comments verbatim until the next rule/statement.
+    let preludeStart = i;
+    while (preludeStart < css.length) {
+      if (/\s/.test(css[preludeStart])) { preludeStart++; continue; }
+      if (css[preludeStart] === '/' && css[preludeStart + 1] === '*') {
+        const end = css.indexOf('*/', preludeStart + 2);
+        preludeStart = end === -1 ? css.length : end + 2;
+        continue;
+      }
+      break;
+    }
+    if (preludeStart >= css.length) {
+      out += css.slice(start);
+      break;
+    }
+
+    let j = preludeStart;
+    let braceIdx = -1;
+    let semiIdx = -1;
+    while (j < css.length) {
+      const ch = css[j];
+      if (ch === '/' && css[j + 1] === '*') {
+        const end = css.indexOf('*/', j + 2);
+        j = end === -1 ? css.length : end + 2;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        j = skipCssString(css, j);
+        continue;
+      }
+      if (ch === ';') { semiIdx = j; break; }
+      if (ch === '{') { braceIdx = j; break; }
+      j++;
+    }
+
+    if (semiIdx !== -1) {
+      out += css.slice(start, semiIdx + 1);
+      i = semiIdx + 1;
+      continue;
+    }
+    if (braceIdx === -1) {
+      out += css.slice(start);
+      break;
+    }
+
+    // Find matching closing brace for this block.
+    let depth = 1;
+    let k = braceIdx + 1;
+    while (k < css.length && depth > 0) {
+      const ch = css[k];
+      if (ch === '/' && css[k + 1] === '*') {
+        const end = css.indexOf('*/', k + 2);
+        k = end === -1 ? css.length : end + 2;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        k = skipCssString(css, k);
+        continue;
+      }
+      if (ch === '{') depth++;
+      else if (ch === '}') depth--;
+      k++;
+    }
+
+    const leading = css.slice(start, preludeStart);
+    const prelude = css.slice(preludeStart, braceIdx);
+    const cleanPrelude = prelude.replace(/\/\*[\s\S]*?\*\//g, '').trim();
+
+    if (cleanPrelude.startsWith('@')) {
+      const atName = cleanPrelude.slice(1).split(/[\s(]/)[0].toLowerCase();
+      if (atName === 'media' || atName === 'supports' || atName === 'container' || atName === 'layer') {
+        const inner = css.slice(braceIdx + 1, k - 1);
+        const strippedInner = stripShadowResets(inner);
+        out += `${leading}${prelude}{${strippedInner}}`;
+      } else {
+        out += css.slice(start, k);
+      }
+      i = k;
+      continue;
+    }
+
+    const parts = splitTopLevel(prelude, ',');
+    const kept = [];
+    let droppedAny = false;
+    for (const part of parts) {
+      const clean = part.replace(/\/\*[\s\S]*?\*\//g, '').trim();
+      if (SHADOW_RESET_SEL_RE.test(clean)) {
+        droppedAny = true;
+      } else {
+        kept.push(part);
+      }
+    }
+
+    if (!droppedAny) {
+      out += css.slice(start, k);
+    } else if (kept.length > 0) {
+      // Preserve trailing space before `{` cleanly when joining remaining selectors.
+      const joined = kept.map((p, idx) => (idx === 0 ? p.trimStart() : p)).join(',');
+      out += `${leading}${joined}${css.slice(braceIdx, k)}`;
+    } else {
+      // Every selector in this rule was a shadow-root reset; drop the whole rule
+      // while preserving any non-whitespace comments that preceded it.
+      const leadWithoutTrailingWs = leading.replace(/[ \t\r\n]+$/, '');
+      if (leadWithoutTrailingWs) out += leadWithoutTrailingWs;
+    }
+    i = k;
+  }
+
+  return out;
 }
 
 /** Leading run of whitespace and `/* … *\/` comments, in any order. */

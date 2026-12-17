@@ -115,6 +115,12 @@ export function inheritFrom(meta, ancestor) {
       prop.docType = base.docType;
       if (!gainedType.includes(prop.name)) gainedType.push(prop.name);
     }
+    if (!prop.negativeAttribute && base.negativeAttribute) {
+      prop.negativeAttribute = base.negativeAttribute;
+    }
+    if (!prop.derived && base.derived) {
+      prop.derived = true;
+    }
   }
   if (gainedDefault.length > 0) inherited.push(`defaults (${gainedDefault.join(', ')})`);
   if (gainedType.length > 0) inherited.push(`documented types (${gainedType.join(', ')})`);

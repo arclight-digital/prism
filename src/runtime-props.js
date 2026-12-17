@@ -125,6 +125,20 @@ function attributeOf(name, declaration) {
 }
 
 /**
+ * Negative boolean attribute for a default-true flag (e.g. `border` ↔ `no-border`),
+ * when declared on the property metadata directly or under a library namespace.
+ */
+function negativeAttributeOf(declaration) {
+  const raw = declaration?.negative ?? declaration?.arc?.negative;
+  return typeof raw === 'string' && SAFE_ATTR_NAME.test(raw) ? raw : null;
+}
+
+/** Whether a reactive property is component-owned derived state (e.g. `scrolled`, `stuck`). */
+function isDerived(declaration) {
+  return declaration?.derived === true || declaration?.arc?.derived === true;
+}
+
+/**
  * Where the component's own prototype chain stops and the framework's begins,
  * for the bases whose names survive.
  *
@@ -271,6 +285,8 @@ function readClass(Ctor) {
     const attr = attributeOf(name, declaration);
     if (attr) coveredAttrs.add(attr.toLowerCase());
     if (declaration?.state === true) continue;
+    const negAttr = negativeAttributeOf(declaration);
+    const derived = isDerived(declaration);
     props.push({
       name,
       type: typeName(declaration?.type),
@@ -281,6 +297,8 @@ function readClass(Ctor) {
       values: [],
       docType: '',
       attribute: attr,
+      ...(negAttr ? { negativeAttribute: negAttr } : {}),
+      ...(derived ? { derived: true } : {}),
     });
   }
 
@@ -320,11 +338,25 @@ function readClass(Ctor) {
     });
   }
 
+  const defaults = readInitialValues(Ctor, props.map((p) => p.name));
+
+  // Fallback for libraries that observe `no-<attr>` for default-true boolean
+  // flags without attaching custom metadata to `elementProperties`.
+  if (extraAttributes.length > 0 && defaults) {
+    const extraSet = new Set(extraAttributes);
+    for (const prop of props) {
+      if (prop.negativeAttribute || prop.type !== 'Boolean' || !prop.attribute) continue;
+      if (defaults.values.get(prop.name) !== 'true') continue;
+      const candidate = `no-${prop.attribute.toLowerCase()}`;
+      if (extraSet.has(candidate)) prop.negativeAttribute = candidate;
+    }
+  }
+
   return {
     props,
     formAssociated: Ctor.formAssociated === true,
     methods: readMethods(Ctor),
-    defaults: readInitialValues(Ctor, props.map((p) => p.name)),
+    defaults,
     styles: readStyles(Ctor),
     extraAttributes,
   };

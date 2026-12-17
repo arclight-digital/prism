@@ -228,4 +228,45 @@ describe('generateCSSBundle', () => {
     expect(results[0].written).toBe(false);
     expect(readFileSync(bundlePath, 'utf-8')).toBe('/* custom bundle */\n');
   });
+
+  it('preserves @layer declarations, base .theme-fixed-* blocks, @supports oklch, and @media (pointer: coarse)', () => {
+    const richBase = `
+      @layer arc-defaults;
+      :root { --text: #fff; }
+      .theme-fixed-dark {
+        color-scheme: dark;
+        --surface-0: #0a0a0c;
+        --divider: rgba(255,255,255,0.1);
+      }
+      .theme-fixed-light {
+        color-scheme: light;
+        --surface-0: #ffffff;
+      }
+      [data-theme="light"] .theme-fixed-dark {
+        --surface-1: #141418;
+      }
+      @supports (color: oklch(0.5 0.1 240)) {
+        :root { --accent: oklch(0.6 0.2 250); }
+        .theme-fixed-dark { --accent: oklch(0.7 0.2 250); }
+      }
+      @media (pointer: coarse) {
+        :root { --touch-min: 44px; }
+      }
+      body { margin: 0; font-family: sans-serif; }
+    `;
+    writeFileSync(join(tmpDir, 'base.css'), richBase);
+    const badge = parseComponent(badgeSource, '/src/content/badge.js', 'arc');
+    const results = generateCSSBundle([badge], { outDir: 'out/css', baseCSS: 'base.css', prefix: 'arc' }, tmpDir);
+    const bundle = readFileSync(results.find((r) => r.path.endsWith('arc-ui.css')).path, 'utf-8');
+
+    expect(bundle).toContain('@layer arc-defaults;');
+    expect(bundle).toContain('.theme-fixed-dark');
+    expect(bundle).toContain('--surface-0: #0a0a0c;');
+    expect(bundle).toContain('.theme-fixed-light');
+    expect(bundle).toContain('color-scheme: light;');
+    expect(bundle).toContain('@supports (color: oklch(0.5 0.1 240))');
+    expect(bundle).toContain('@media (pointer: coarse)');
+    expect(bundle).toContain('--touch-min: 44px;');
+    expect(bundle).not.toContain('body { margin: 0;');
+  });
 });

@@ -181,6 +181,40 @@ function edgeCaseMetas() {
       interactivity: 'interactive',
       hostDisplay: 'block',
     },
+    {
+      tag: 'arc-range-slider',
+      className: 'ArcRangeSlider',
+      pascalName: 'RangeSlider',
+      tier: 'input',
+      props: [
+        { name: 'low', type: 'Number', default: '0', reflect: false, values: [], docType: '', attribute: 'low' },
+        { name: 'high', type: 'Number', default: '100', reflect: false, values: [], docType: '', attribute: 'high' },
+        { name: 'min', type: 'Number', default: '0', reflect: false, values: [], docType: '', attribute: 'min' },
+        { name: 'max', type: 'Number', default: '100', reflect: false, values: [], docType: '', attribute: 'max' },
+        { name: 'maxLines', type: 'Number', default: 'null', reflect: false, values: [], docType: 'number | null', attribute: 'max-lines' },
+        { name: 'hour12', type: 'Boolean', default: 'null', reflect: false, values: [], docType: 'boolean | null', attribute: 'hour12' },
+        { name: 'expanded', type: 'Boolean', default: '', reflect: false, values: [], docType: 'boolean | number', attribute: 'expanded' },
+        { name: 'data', type: 'Object', default: 'null', reflect: false, values: [], docType: 'Record<string, unknown> | unknown[] | string | number | boolean | null', attribute: null },
+        { name: 'border', type: 'Boolean', default: 'true', reflect: true, values: [], docType: '', attribute: 'border', negativeAttribute: 'no-border' },
+        { name: 'scrolled', type: 'Boolean', default: 'false', reflect: true, values: [], docType: '', attribute: 'scrolled', derived: true },
+        { name: 'autoPlay', type: 'Boolean', default: 'false', reflect: false, values: [], docType: '', attribute: 'autoplay' },
+      ],
+      css: '',
+      template: '<slot></slot>',
+      slots: [],
+      slotsInMarkup: [],
+      hasDefaultSlot: true,
+      noDefaultSlot: false,
+      events: ['arc-change', 'arc-input'],
+      eventDetails: { 'arc-change': ['low', 'high'], 'arc-input': ['low', 'high'] },
+      eventWrites: {},
+      eventTypes: { 'arc-change': '{ low: number; high: number }', 'arc-input': '{ low: number; high: number }' },
+      extraAttributes: ['no-border'],
+      methods: ['reset'],
+      formAssociated: true,
+      interactivity: 'interactive',
+      hostDisplay: 'block',
+    },
   ];
 }
 
@@ -294,7 +328,13 @@ for (const [name, spec] of Object.entries(FRAMEWORKS)) {
 
   const outDir = join(dir, 'src', name);
   for (const meta of metas) {
-    spec.generate(meta, { outDir: `src/${name}`, wcPackage: '@arclux/arc-ui', prefix: 'arc', barrels: true }, dir);
+    spec.generate(meta, {
+      outDir: `src/${name}`,
+      wcPackage: '@arclux/arc-ui',
+      prefix: 'arc',
+      barrels: true,
+      formValue: { 'arc-range-slider': ['low', 'high'] },
+    }, dir);
     if (spec.barrels) {
       const [updateTier, updateRoot] = spec.barrels;
       updateTier(meta, outDir);

@@ -9,14 +9,31 @@
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { HEADER_HTML as HEADER, claimOutput } from './header.js';
-import { tsType, customEventType, acceptsChildren, typedDefault } from './types.js';
+import { tsType, customEventType, acceptsChildren } from './types.js';
 import { deriveBindings, boundPropNames, handlerName } from './bindings.js';
 import { needsHandle, methodPhrase, handleName, elementClassIdent } from './handles.js';
 import { registerImport } from './imports.js';
 
-/** Format a default value for Vue's withDefaults(). */
-function vueDefault(prop) {
-  return typedDefault(prop, { arrayFactory: true });
+/**
+ * Whether a TypeScript type string has a top-level boolean union member
+ * (`boolean`, `true`, or `false`). Vue 3's compiler emits runtime `Boolean`
+ * in the prop's `type` array for any such union and coerces omitted props to
+ * `false` unless `withDefaults` explicitly defaults them to `undefined`.
+ */
+function hasTopLevelBoolean(typeStr) {
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i <= typeStr.length; i++) {
+    const ch = typeStr[i];
+    if (ch === '<' || ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === '>' || ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    else if ((ch === '|' && depth === 0) || i === typeStr.length) {
+      const part = typeStr.slice(start, i).trim();
+      if (part === 'boolean' || part === 'true' || part === 'false') return true;
+      start = i + 1;
+    }
+  }
+  return false;
 }
 
 /**
@@ -89,32 +106,39 @@ export function generateVue(meta, config, root) {
   lines.push('');
 
   // Props.
-  // Any Boolean prop without a concrete default gets an explicit `undefined`
-  // default in `withDefaults` — without it, Vue 3's `{ type: Boolean }` casts
-  // omitted props to `false`, breaking nullable/default-true booleans like
-  // `<Clock />`'s `hour12`.
-  const defaultEntries = [];
-  for (const prop of meta.props) {
-    const def = vueDefault(prop);
-    if (def !== undefined) {
-      defaultEntries.push([prop.name, def]);
-    } else if (tsType(prop) === 'boolean') {
-      defaultEntries.push([prop.name, 'undefined']);
-    }
-  }
-  const hasDefaults = defaultEntries.length > 0;
+  // Omit concrete defaults from `withDefaults` so the custom element owns its
+  // constructor defaults and Vue's `patchProps` never clobbers uncontrolled
+  // form controls (`value`, `checked`, `files`) or compound setters like
+  // `<DateRangePicker start="..." end="..." />` on mount or sibling updates.
+  // Any prop whose runtime type can include `Boolean` (including unions like
+  // `boolean | null`, `boolean | number`, or JSON data unions) gets an
+  // explicit `undefined` default so Vue 3 does not coerce omitted props to
+  // `false`.
+  const boolDefaults = meta.props
+    .filter((prop) => prop.type === 'Boolean' || hasTopLevelBoolean(tsType(prop)))
+    .map((prop) => prop.name);
+  const boolDefaultSet = new Set(boolDefaults);
+  const hasDefaults = boolDefaults.length > 0;
 
   if (hasProps) {
     const propsBlock = meta.props
-      .map((p) => `  ${p.name}?: ${tsType(p)};`)
+      .map((p) => {
+        const t = tsType(p);
+        // Include `| undefined` on `withDefaults(..., { x: undefined })` props so
+        // packages built with `exactOptionalPropertyTypes: true` pass `vue-tsc`.
+        const propType = boolDefaultSet.has(p.name) && !/\bundefined\b/.test(t)
+          ? `${t} | undefined`
+          : t;
+        return `  ${p.name}?: ${propType};`;
+      })
       .join('\n');
 
     if (hasDefaults) {
       lines.push(`const props = withDefaults(defineProps<{`);
       lines.push(propsBlock);
       lines.push(`}>(), {`);
-      for (const [name, def] of defaultEntries) {
-        lines.push(`  ${name}: ${def},`);
+      for (const name of boolDefaults) {
+        lines.push(`  ${name}: undefined,`);
       }
       lines.push(`});`);
     } else {
@@ -123,17 +147,74 @@ export function generateVue(meta, config, root) {
       lines.push(`}>();`);
     }
 
-    // Filter out `undefined` entries before binding onto the custom element so
-    // omitted props never overwrite constructor defaults (`<Calendar />` year).
-    // Prefix keys matching `/^on[^a-z]/` (so props like `onLabel` route to
-    // `patchDOMProp` instead of `patchEvent`) and `v === false` (so Vue 3 SSR
-    // never serializes `<arc-badge pill="false">`, which Lit reads as `true`,
-    // while client-side `patchProp` strips `.` and sets `el.pill = false`).
+    const negEntries = meta.props
+      .filter((p) => p.negativeAttribute)
+      .map((p) => [p.name, p.negativeAttribute]);
+    const attrEntries = meta.props
+      .filter((p) => {
+        if (p.negativeAttribute || p.attribute === null) return false;
+        const attr = p.attribute === undefined ? p.name.toLowerCase() : p.attribute;
+        return attr !== p.name;
+      })
+      .map((p) => [p.name, p.attribute === undefined ? p.name.toLowerCase() : p.attribute]);
+    const propOnlyNames = meta.props
+      .filter((p) => p.attribute === null && !p.negativeAttribute)
+      .map((p) => p.name);
+
+    // Filter out `undefined` entries so omitted props never overwrite element
+    // defaults. Vue's `^` prefix forces an HTML attribute (rendered on SSR,
+    // stripped of `^` by ssrRenderAttrs), and `.` forces a DOM property
+    // (ignored on SSR, stripped of `.` by patchProp on the client):
+    // - default-true negative flags (`no-*`) emit `^no-*=""` when `false`,
+    // - camelCase/kebab-mapped props emit `^<attr>` so SSR never writes
+    //   camelCase attribute names,
+    // - `false`, `null`, objects, and `attribute: false` props route to `.prop`
+    //   so SSR never emits `pill="false"` or `[object Object]`.
     lines.push('');
+    if (negEntries.length > 0) {
+      lines.push(`const __negAttrs: Record<string, string> = { ${negEntries.map(([k, v]) => `${k}: '${v}'`).join(', ')} };`);
+    }
+    if (attrEntries.length > 0) {
+      lines.push(`const __attrNames: Record<string, string> = { ${attrEntries.map(([k, v]) => `${k}: '${v}'`).join(', ')} };`);
+    }
+    if (propOnlyNames.length > 0) {
+      lines.push(`const __propOnly = new Set([${propOnlyNames.map((k) => `'${k}'`).join(', ')}]);`);
+    }
     lines.push('const __attrs = computed(() => {');
     lines.push('  const out: Record<string, unknown> = {};');
     lines.push('  for (const [k, v] of Object.entries(props) as [string, unknown][]) {');
-    lines.push("    if (v !== undefined) out[/^on[^a-z]/.test(k) || v === false ? `.${k}` : k] = v;");
+    lines.push('    if (v === undefined) continue;');
+    if (negEntries.length > 0) {
+      lines.push('    if (k in __negAttrs) {');
+      lines.push("      if (v === false) out[`^${__negAttrs[k]}`] = '';");
+      lines.push('      out[`.${k}`] = v;');
+      lines.push('      continue;');
+      lines.push('    }');
+    }
+    const propOnlyCond = propOnlyNames.length > 0 ? ' || __propOnly.has(k)' : '';
+    lines.push(`    if (v === false || v === null || typeof v === 'object'${propOnlyCond}) {`);
+    lines.push('      out[`.${k}`] = v;');
+    lines.push('      continue;');
+    lines.push('    }');
+    if (attrEntries.length > 0) {
+      lines.push('    const attr = __attrNames[k];');
+      lines.push('    if (attr) {');
+      lines.push("      out[`^${attr}`] = v === true ? '' : v;");
+      lines.push('      out[`.${k}`] = v;');
+      lines.push('    } else if (v === true) {');
+      lines.push("      out[`^${k}`] = '';");
+      lines.push('      out[`.${k}`] = true;');
+      lines.push('    } else {');
+      lines.push('      out[/^on[^a-z]/.test(k) ? `.${k}` : k] = v;');
+      lines.push('    }');
+    } else {
+      lines.push('    if (v === true) {');
+      lines.push("      out[`^${k}`] = '';");
+      lines.push('      out[`.${k}`] = true;');
+      lines.push('    } else {');
+      lines.push('      out[/^on[^a-z]/.test(k) ? `.${k}` : k] = v;');
+      lines.push('    }');
+    }
     lines.push('  }');
     lines.push('  return out;');
     lines.push('});');
@@ -169,7 +250,7 @@ export function generateVue(meta, config, root) {
     const used = new Set([
       ...meta.props.map((p) => p.name),
       ...vueImportNames,
-      'props', '__attrs', '__slots', slotTag, '__stampSlot',
+      'props', '__attrs', '__negAttrs', '__attrNames', '__propOnly', '__slots', slotTag, '__stampSlot',
     ]);
     lines.push('');
     for (const [event, props] of twoWay) {

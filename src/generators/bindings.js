@@ -35,20 +35,87 @@
  * @returns {Map<string, Array<{ prop: string, key: string }>>} event name → the
  *   props it writes back, each with the detail key carrying the value
  */
+import { tsType } from './types.js';
+
+/**
+ * Extract the documented TypeScript type of a named key inside a
+ * `CustomEvent<{ key: T }>` or `{ key: T }` detail annotation, or null when
+ * the event detail is untyped or not an object literal.
+ */
+function detailKeyType(eventTypeStr, key) {
+  if (!eventTypeStr || typeof eventTypeStr !== 'string') return null;
+  let inner = eventTypeStr.trim();
+  const ce = /^CustomEvent<([\s\S]+)>$/.exec(inner);
+  if (ce) inner = ce[1].trim();
+  if (!inner.startsWith('{') || !inner.endsWith('}')) return null;
+  const body = inner.slice(1, -1);
+  const parts = [];
+  let depth = 0;
+  let cur = '';
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch === '{' || ch === '(' || ch === '[' || ch === '<') depth++;
+    else if (ch === '}' || ch === ')' || ch === ']' || ch === '>') depth--;
+    if ((ch === ';' || ch === ',') && depth === 0) {
+      parts.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(cur);
+  for (const part of parts) {
+    const m = /^\s*([A-Za-z_$][\w$]*)\s*\??\s*:\s*([\s\S]+?)\s*$/.exec(part);
+    if (m && m[1] === key) return m[2].trim();
+  }
+  return null;
+}
+
+/** Classify a TS type into a coarse primitive/array category, or null if ambiguous. */
+function typeCategory(tsTypeStr, propMetaType = '') {
+  const t = tsTypeStr
+    .replace(/\b(?:null|undefined)\s*\|\s*|\s*\|\s*(?:null|undefined)\b/g, '')
+    .trim();
+  if (!t || /^(?:unknown|any)$/.test(t)) return null;
+  if (/\[\]$/.test(t) || /^(?:Readonly)?Array</.test(t) || propMetaType === 'Array') return 'array';
+  if (t === 'boolean' || propMetaType === 'Boolean') return 'boolean';
+  if (t === 'number' || propMetaType === 'Number') return 'number';
+  if (t === 'string' || /^(['"])[^'"]*\1(?:\s*\|\s*(['"])[^'"]*\2)*$/.test(t)) return 'string';
+  return null;
+}
+
+/**
+ * True when an event's documented detail key type provably disagrees with the
+ * target prop's declared type (e.g. `arc-input` firing `{ value: string }` as
+ * a filter query on a component whose `value` prop is `string[]`).
+ */
+export function isDetailTypeIncompatible(prop, eventTypeStr, key) {
+  const keyType = detailKeyType(eventTypeStr, key);
+  if (!keyType) return false;
+  const detailCat = typeCategory(keyType);
+  const propCat = typeCategory(tsType(prop), prop.type);
+  return detailCat !== null && propCat !== null && detailCat !== propCat;
+}
+
 export function deriveBindings(meta, config = {}) {
   const byEvent = new Map();
   const rule = config.bindings?.[meta.tag];
   const excluded = new Set(rule?.exclude ?? []);
-  const propNames = new Set(meta.props.map((p) => p.name));
+  const excludedEvents = new Set(rule?.excludeEvents ?? []);
+  const propByName = new Map(meta.props.map((p) => [p.name, p]));
 
   const declaredEvents = meta.events ? new Set(meta.events) : null;
   for (const [event, keys] of Object.entries(meta.eventDetails ?? {})) {
     if (declaredEvents && !declaredEvents.has(event)) continue;
+    if (excludedEvents.has(event)) continue;
     const writes = meta.eventWrites?.[event] ?? {};
+    const eventTypeStr = meta.eventTypes?.[event];
     const byProp = new Map();
     for (const key of keys) {
       const prop = writes[key] ?? key;
-      if (!propNames.has(prop) || excluded.has(prop)) continue;
+      const propMeta = propByName.get(prop);
+      if (!propMeta || propMeta.derived === true || excluded.has(prop)) continue;
+      if (isDetailTypeIncompatible(propMeta, eventTypeStr, key)) continue;
       // Where two keys of one payload carry the same prop, the one that names
       // it outright is the plainer write-back path; otherwise the first wins.
       if (byProp.has(prop) && key !== prop) continue;

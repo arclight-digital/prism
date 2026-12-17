@@ -14,7 +14,8 @@
  */
 
 import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
-import { join, dirname, relative } from 'node:path';
+import { join, dirname, relative, resolve } from 'node:path';
+import { createRequire } from 'node:module';
 
 /**
  * What each package's build emits, and therefore what its subpaths point at.
@@ -97,6 +98,50 @@ function isPrismManagedSubpath(subpath, target, tiers, srcPrefix, hasBarrels) {
     );
     if (inTier && /\.(js|ts|tsx|svelte|vue)$/.test(def)) return true;
   }
+  return false;
+}
+
+/**
+ * Check whether the underlying web-components package marks its registration
+ * modules as side-effectful. When `wcPackage` owns its own `sideEffects` (not
+ * `false` and not `[]`), bundlers retain `@scope/wc/<component>` registration
+ * imports even when a wrapper package sets `"sideEffects": false` to enable
+ * full barrel tree-shaking.
+ */
+function wcPackageOwnsSideEffects(wcPackage, config, pkgJsonPath, root) {
+  if (!wcPackage) return false;
+
+  const inspect = (candidatePath) => {
+    if (!existsSync(candidatePath)) return null;
+    try {
+      const pkg = JSON.parse(readFileSync(candidatePath, 'utf-8'));
+      if (pkg?.name !== wcPackage) return null;
+      return pkg.sideEffects !== false && !(Array.isArray(pkg.sideEffects) && pkg.sideEffects.length === 0);
+    } catch {
+      return null;
+    }
+  };
+
+  // 1. Walk up from `config.components` inside the monorepo.
+  if (config?.components) {
+    let dir = resolve(root, config.components);
+    const rootAbs = resolve(root);
+    while (dir && (dir === rootAbs || dir.startsWith(`${rootAbs}/`) || dir.startsWith(`${rootAbs}\\`))) {
+      const found = inspect(join(dir, 'package.json'));
+      if (found !== null) return found;
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+
+  // 2. Fallback: resolve `wcPackage/package.json` from the wrapper package.
+  try {
+    const resolved = createRequire(pkgJsonPath).resolve(`${wcPackage}/package.json`);
+    const found = inspect(resolved);
+    if (found !== null) return found;
+  } catch { /* wcPackage not installed / unresolvable here */ }
+
   return false;
 }
 
@@ -190,12 +235,15 @@ export function generateExportsMap(framework, section, config, root) {
   // never reformats the parts of the manifest prism doesn't own.
   writeFileSync(pkgJsonPath, `${JSON.stringify(pkgJson, null, 2)}\n`);
 
+  const wcOwnsSideEffects = pkgJson.sideEffects === false
+    && wcPackageOwnsSideEffects(section.wcPackage, config, pkgJsonPath, root);
+
   return {
     path: pkgJsonPath,
     written: true,
     subpaths: Object.keys(exports).length,
     missing,
     collisions,
-    sideEffectsFalse: pkgJson.sideEffects === false,
+    sideEffectsFalse: pkgJson.sideEffects === false && !wcOwnsSideEffects,
   };
 }

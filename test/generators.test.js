@@ -320,11 +320,11 @@ describe('generateSolid', () => {
 });
 
 describe('generatePreact', () => {
-  it('produces a .tsx file with FunctionComponent', () => {
+  it('produces a .tsx file forwarding refs to the custom element', () => {
     const result = generatePreact(meta, config('out/preact'), tmpDir);
     expect(result.written).toBe(true);
     const content = readFileSync(result.path, 'utf-8');
-    expect(content).toContain('FunctionComponent');
+    expect(content).toContain('forwardRef<ArcButton, ButtonProps>');
     expect(content).toContain('arc-button');
   });
 });
@@ -449,14 +449,22 @@ describe('event wiring (regressions)', () => {
     expect(content).toContain('removeEventListener');
   });
 
-  it('Preact keeps the simple functional form when there are no events', () => {
+  it('Preact skips event listener wiring when there are no events and omits hooks when propless', () => {
     const staticMeta = { ...meta, events: [] };
     const content = readFileSync(
       generatePreact(staticMeta, config('out/preact'), tmpDir).path,
       'utf-8',
     );
-    expect(content).not.toContain('preact/hooks');
     expect(content).not.toContain('addEventListener');
+    expect(content).not.toContain('handlersRef');
+
+    const propless = { ...meta, props: [], events: [] };
+    const bare = readFileSync(
+      generatePreact(propless, config('out/preact-bare'), tmpDir).path,
+      'utf-8',
+    );
+    expect(bare).not.toContain('preact/hooks');
+    expect(bare).toContain('ref: forwarded');
   });
 });
 
@@ -892,7 +900,7 @@ describe('reserved words in binding position', () => {
 
     // Interface key and element property keep the real name; only the local moves.
     expect(content).toContain('for?: string;');
-    expect(content).toContain('if (forProp !== undefined) el.for = forProp;');
+    expect(content).toContain("__sync('for', () => forProp);");
     expect(content).not.toMatch(/\{for\}/);
     // Write-back assigns the local, but still reads the real detail key.
     expect(content).toContain('forProp = detail.for as');
@@ -902,21 +910,22 @@ describe('reserved words in binding position', () => {
     const result = generatePreact(labelMeta, config('out/preact'), tmpDir);
     const content = readFileSync(result.path, 'utf-8');
 
-    const pattern = content.match(/FunctionComponent<LabelProps> = \(\{ (.*?) \}\) =>/)[1];
+    const pattern = content.match(/forwardRef<ArcLabel, LabelProps>\(\(\{ (.*?) \}, forwarded\) =>/)[1];
     expect(isValidBindingPattern(pattern)).toBe(true);
     // Regular props stay in `...rest` so omitted props are never defaulted to
     // `undefined` and reserved names never appear in binding position at all.
     expect(pattern).not.toContain('for');
 
     expect(content).toContain('for?: string;');
-    expect(content).toContain("h('arc-label', { ...rest, ref }, children)");
+    expect(content).toContain("h('arc-label', { ...hostProps, ref }, children)");
   });
 
   it('Vue forwards props through a filtered computed object rather than bare identifiers', () => {
     const result = generateVue(labelMeta, config('out/vue'), tmpDir);
     const content = readFileSync(result.path, 'utf-8');
 
-    expect(content).toContain('const props = withDefaults(defineProps<{');
+    // Non-boolean props omit `withDefaults` so element constructor defaults own omitted values.
+    expect(content).toContain('const props = defineProps<{');
     expect(content).toContain('v-bind="__attrs"');
     expect(content).not.toContain(':for="for"');
   });
@@ -980,7 +989,7 @@ describe('reserved words in binding position', () => {
     expect(content).toContain('for={forProp_}');
     // `forProp` is camelCase, so it reaches the element as a property rather
     // than an attribute, and is deliberately absent from the template.
-    expect(content).toContain('el.forProp = forProp;');
+    expect(content).toContain("__sync('forProp', () => forProp);");
     expect(content).not.toContain('{forProp}');
   });
 
@@ -1267,8 +1276,8 @@ describe('camelCase props reach the element as properties', () => {
 
   it('Svelte sets them as properties and omits them from the template', () => {
     const c = readFileSync(generateSvelte(confirm(), config('out/cc-s'), tmpDir).path, 'utf-8');
-    expect(c).toContain('if (confirmLabel !== undefined) el.confirmLabel = confirmLabel;');
-    expect(c).toContain('if (autoResize !== undefined) el.autoResize = autoResize;');
+    expect(c).toContain("__sync('confirmLabel', () => confirmLabel);");
+    expect(c).toContain("__sync('autoResize', () => autoResize);");
     expect(c).toContain('bind:this={__el}');
     // The dead attribute is gone — `confirmlabel` was never observed anyway.
     expect(c).not.toContain('{confirmLabel}');
@@ -1283,7 +1292,8 @@ describe('camelCase props reach the element as properties', () => {
       props: [{ name: 'confirmLabel', type: 'String', default: '', reflect: false, values: [], docType: '' }],
     });
     const c = readFileSync(generateSvelte(noDefault, config('out/cc-s2'), tmpDir).path, 'utf-8');
-    expect(c).toContain('if (confirmLabel !== undefined)');
+    expect(c).toContain('if (val !== undefined)');
+    expect(c).toContain("__sync('confirmLabel', () => confirmLabel);");
   });
 
   it('Svelte adds no effect at all when every prop is lowercase', () => {
@@ -1338,7 +1348,7 @@ describe('a component with nothing to destructure', () => {
 
   it('Preact emits valid destructuring', () => {
     const c = readFileSync(generatePreact(bare, config('out/bare-p'), tmpDir).path, 'utf-8');
-    expect(c).toContain('({ ...rest })');
+    expect(c).toContain('({ ...rest }, forwarded)');
     expect(c).not.toContain('({ , ');
   });
 
@@ -1480,10 +1490,10 @@ describe('the element handle', () => {
     expect(verifyHandle('solid', content, collides)).toBe(null);
   });
 
-  it('gives Preact the ref hook without the listener hook, on a component with no events', () => {
+  it('gives Preact only the ref hooks on a method-driven component with no props or events', () => {
     // The import list is exact: `noUnusedLocals` is on in the template every
     // Preact consumer starts from, so an unused hook import fails the build.
-    const quiet = { ...driven, events: [] };
+    const quiet = { ...driven, props: [], events: [] };
     const content = read(generatePreact(quiet, config('out/h-quiet-p'), tmpDir));
     expect(content).toContain("import { useImperativeHandle, useRef } from 'preact/hooks';");
     expect(content).not.toContain('useLayoutEffect');
@@ -1614,10 +1624,13 @@ describe('wrapper audit regressions (all six frameworks)', () => {
 
   it('Vue preserves defaultless Boolean and Number defaults, prevents SSR boolean-false strings, and stamps named slots', () => {
     const out = readFileSync(generateVue(calendarMeta, config('out/reg-vue'), tmpDir).path, 'utf-8');
-    // Defaultless Boolean gets explicit `undefined` in withDefaults so Vue does not coerce it to `false`.
+    // Boolean prop gets explicit `undefined` in withDefaults so Vue does not coerce it to `false`.
     expect(out).toContain('use24h: undefined,');
-    // Filtered computed skips `undefined` and prefixes `on*` / `false` with `.` for DOM prop + clean SSR.
-    expect(out).toContain("if (v !== undefined) out[/^on[^a-z]/.test(k) || v === false ? `.${k}` : k] = v;");
+    // Non-boolean concrete defaults are omitted so Vue never overwrites element/uncontrolled state.
+    expect(out).not.toContain("label: 'Date'");
+    // Filtered computed skips `undefined` and routes `false`/`null`/objects to `.` for DOM prop + clean SSR.
+    expect(out).toContain('if (v === undefined) continue;');
+    expect(out).toContain("if (v === false || v === null || typeof v === 'object') {");
     expect(out).toContain('v-bind="__attrs"');
     // Named slot wrapper uses valid ASCII-letter tag `PrismSlot` and handles Static/Text VNodes.
     expect(out).toContain('__stampSlot');
@@ -1628,17 +1641,18 @@ describe('wrapper audit regressions (all six frameworks)', () => {
     expect(out).toContain("'arc-select': [event: CustomEvent<{ year: number }>];");
   });
 
-  it('Preact preserves element defaults (no prop destructuring), imports ComponentChildren, uses useLayoutEffect + handlersRef', () => {
+  it('Preact preserves element defaults (no prop destructuring), forwards ref, imports ComponentChildren, uses useLayoutEffect + handlersRef', () => {
     const out = readFileSync(generatePreact(calendarMeta, config('out/reg-preact'), tmpDir).path, 'utf-8');
-    expect(out).toContain("import { h, type FunctionComponent, type ComponentChildren } from 'preact';");
-    expect(out).toContain("import { useLayoutEffect, useRef } from 'preact/hooks';");
+    expect(out).toContain("import { h, type ComponentChildren } from 'preact';");
+    expect(out).toContain("import { forwardRef } from 'preact/compat';");
+    expect(out).toContain("import { useImperativeHandle, useLayoutEffect, useRef } from 'preact/hooks';");
     expect(out).toContain('children?: ComponentChildren;');
     expect(out).toContain('style?: string | Record<string, string | number>;');
     expect(out).toContain('onArcSelect?: (e: CustomEvent<{ year: number }>) => void;');
     expect(out).toContain('onArcSelect?: ((e: CustomEvent<{ year: number }>) => void) | undefined');
     // Regular props are NOT destructured out of rest (so omitted props don't clobber defaults).
-    expect(out).toContain('({ onArcSelect, children, ...rest })');
-    expect(out).toContain('{ ...rest, ref }');
+    expect(out).toContain('({ onArcSelect, children, ...rest }, forwarded)');
+    expect(out).toContain('{ ...hostProps, ref }');
   });
 
   it('Solid 2 uses static dynamic(), omit(), SSR attributes, client prop:, and ref/onCleanup custom events', () => {
@@ -1679,10 +1693,10 @@ describe('wrapper audit regressions (all six frameworks)', () => {
     expect(out).not.toContain('isServer');
   });
 
-  it('Svelte routes defaultless props through guarded $effect so constructor defaults survive', () => {
+  it('Svelte routes defaultless props through per-prop $effect so constructor defaults survive', () => {
     const out = readFileSync(generateSvelte(calendarMeta, config('out/reg-svelte'), tmpDir).path, 'utf-8');
-    expect(out).toContain('if (year !== undefined) el.year = year;');
-    expect(out).toContain('if (use24h !== undefined) el.use24h = use24h;');
+    expect(out).toContain("__sync('year', () => year);");
+    expect(out).toContain("__sync('use24h', () => use24h);");
     expect(out).toContain("'onarc-select'?: (e: CustomEvent<{ year: number }>) => void;");
     // Static string default stays directly in markup.
     expect(out).toContain('{label}');
@@ -1741,20 +1755,20 @@ describe('challenger-verified edge cases across all six frameworks', () => {
       hostDisplay: 'inline-flex',
     };
 
-    // Svelte: non-HTML booleans (`pill`), `Object` (`config`), and `on*` props route via `$effect`;
+    // Svelte: non-HTML booleans (`pill`), `Object` (`config`), and `on*` props route via per-prop `$effect`;
     // standard HTML boolean `disabled` stays an attribute for clean SSR.
     const svelte = readFileSync(generateSvelte(toggleMeta, config('out/ch-sv'), tmpDir).path, 'utf-8');
-    expect(svelte).toContain('if (pill !== undefined) el.pill = pill;');
-    expect(svelte).toContain('if (onLabel !== undefined) el.onLabel = onLabel;');
-    expect(svelte).toContain('if (online !== undefined) el.online = online;');
-    expect(svelte).toContain('if (config !== undefined) el.config = config;');
+    expect(svelte).toContain("__sync('pill', () => pill);");
+    expect(svelte).toContain("__sync('onLabel', () => onLabel);");
+    expect(svelte).toContain("__sync('online', () => online);");
+    expect(svelte).toContain("__sync('config', () => config);");
     expect(svelte).toContain('{disabled}');
 
-    // Preact: `onLabel` & `online` are destructured out of `rest` and assigned via `useLayoutEffect`.
+    // Preact: `onLabel` & `online` are marked prop-only (kept out of `hostProps` so Preact
+    // never attaches them as DOM event listeners) and assigned via `useLayoutEffect`.
     const preact = readFileSync(generatePreact(toggleMeta, config('out/ch-pr'), tmpDir).path, 'utf-8');
-    expect(preact).toContain('({ onLabel, online, children, ...rest })');
-    expect(preact).toContain('if (onLabel !== undefined) el.onLabel = onLabel;');
-    expect(preact).toContain('if (online !== undefined) el.online = online;');
+    expect(preact).toContain("const __propOnly = new Set(['onLabel', 'online']);");
+    expect(preact).toContain('if (!Object.is(el[k], v)) el[k] = v;');
   });
 
   it('handles colliding component/class names (`Dynamic`, `Modal` where className === pascalName) and `children`/`el`/`detail`/`$foo` props', () => {
@@ -1797,7 +1811,7 @@ describe('challenger-verified edge cases across all six frameworks', () => {
     // No duplicate `children` in destructuring, `$token` renamed safely, `el`/`detail` locals disambiguated!
     expect(svelte).not.toContain('children, children');
     expect(svelte).toContain('$token: tokenProp');
-    expect(svelte).toContain('const __host = __el');
+    expect(svelte).toContain("__sync('el', () => el);");
     expect(svelte).toContain('const __detail =');
 
     const preact = readFileSync(generatePreact(dynamicMeta, config('out/ch-pr-dyn'), tmpDir).path, 'utf-8');
@@ -1830,5 +1844,230 @@ describe('challenger-verified edge cases across all six frameworks', () => {
     const vue = readFileSync(generateVue(trickyMeta, config('out/ch-vue-tricky'), tmpDir).path, 'utf-8');
     expect(vue).not.toContain('DEFAULT_ITEM');
     expect(vue).not.toContain('withDefaults(');
+  });
+});
+
+describe('4.0.2 audit regressions (bindings, Vue defaults/booleans, Svelte per-prop sync, SSR flags, Preact null/ref, Angular nullable)', () => {
+  it('blocks type-mismatched filter events (`arc-input` string vs `value: string[]`), honors excludeEvents, and skips derived props', () => {
+    const multiSelect = {
+      tag: 'arc-multi-select',
+      className: 'ArcMultiSelect',
+      pascalName: 'MultiSelect',
+      tier: 'input',
+      props: [
+        { name: 'value', type: 'Array', default: '[]', reflect: false, values: [], docType: 'string[]', attribute: null },
+        { name: 'scrolled', type: 'Boolean', default: 'false', reflect: true, values: [], docType: '', attribute: 'scrolled', derived: true },
+      ],
+      css: '',
+      template: '<slot></slot>',
+      slots: [],
+      hasDefaultSlot: true,
+      events: ['arc-input', 'arc-change', 'arc-scroll'],
+      eventDetails: { 'arc-input': ['value'], 'arc-change': ['value'], 'arc-scroll': ['scrolled'] },
+      eventTypes: {
+        'arc-input': 'CustomEvent<{ value: string }>',
+        'arc-change': 'CustomEvent<{ value: string[] }>',
+        'arc-scroll': 'CustomEvent<{ scrolled: boolean }>',
+      },
+      methods: [],
+      interactivity: 'interactive',
+      hostDisplay: 'block',
+    };
+
+    const svelte = readFileSync(generateSvelte(multiSelect, config('out/r402-ms-sv'), tmpDir).path, 'utf-8');
+    // `arc-change` binds `value`, while mismatched `arc-input` and `derived` `scrolled` do NOT write back.
+    expect(svelte).toContain('onarc-change={__onArcChange}');
+    expect(svelte).not.toContain('__onArcInput');
+    expect(svelte).not.toContain('__onArcScroll');
+    expect(svelte).toContain('value = $bindable()');
+    expect(svelte).not.toContain('scrolled = $bindable()');
+    expect(svelte).not.toContain('scrolled = false');
+
+    // Explicit `excludeEvents` blocks same-type filter events (e.g. Combobox string query vs string value).
+    const combobox = {
+      ...multiSelect,
+      tag: 'arc-combobox',
+      className: 'ArcCombobox',
+      pascalName: 'Combobox',
+      props: [{ name: 'value', type: 'String', default: "''", reflect: false, values: [], docType: '', attribute: 'value' }],
+      events: ['arc-input', 'arc-change'],
+      eventDetails: { 'arc-input': ['value'], 'arc-change': ['value'] },
+      eventTypes: {
+        'arc-input': 'CustomEvent<{ value: string }>',
+        'arc-change': 'CustomEvent<{ value: string }>',
+      },
+    };
+    const vue = readFileSync(
+      generateVue(combobox, { ...config('out/r402-cb-v'), bindings: { 'arc-combobox': { excludeEvents: ['arc-input'] } } }, tmpDir).path,
+      'utf-8',
+    );
+    expect(vue).toContain('function onArcChange(');
+    expect(vue).not.toContain('function onArcInput(');
+  });
+
+  it('Vue omits concrete defaults, defaults boolean-union props to undefined, and maps negative flags + kebab attrs for SSR', () => {
+    const complexMeta = {
+      tag: 'arc-json-tree',
+      className: 'ArcJsonTree',
+      pascalName: 'JsonTree',
+      tier: 'data',
+      props: [
+        { name: 'value', type: 'String', default: "''", reflect: false, values: [], docType: '', attribute: 'value' },
+        { name: 'data', type: 'Object', default: 'null', reflect: false, values: [], docType: 'Record<string, unknown> | unknown[] | string | number | boolean | null', attribute: null },
+        { name: 'expanded', type: 'Boolean', default: '', reflect: false, values: [], docType: 'boolean | number', attribute: 'expanded' },
+        { name: 'hour12', type: 'Boolean', default: 'null', reflect: false, values: [], docType: 'boolean | null', attribute: 'hour12' },
+        { name: 'border', type: 'Boolean', default: 'true', reflect: true, values: [], docType: '', attribute: 'border', negativeAttribute: 'no-border' },
+        { name: 'maxLines', type: 'Number', default: 'null', reflect: false, values: [], docType: 'number | null', attribute: 'max-lines' },
+        { name: 'autoPlay', type: 'Boolean', default: 'false', reflect: false, values: [], docType: '', attribute: 'autoplay' },
+      ],
+      css: '',
+      template: '<slot></slot>',
+      slots: [],
+      hasDefaultSlot: true,
+      events: [],
+      eventDetails: {},
+      methods: [],
+      interactivity: 'interactive',
+      hostDisplay: 'block',
+    };
+
+    const vue = readFileSync(generateVue(complexMeta, config('out/r402-vue'), tmpDir).path, 'utf-8');
+    // Concrete `value: ''` is NOT defaulted in withDefaults (preserves DateRangePicker / uncontrolled forms).
+    expect(vue).not.toContain("value: ''");
+    // Every boolean and boolean-union prop gets `undefined` default + `| undefined` type for exactOptionalPropertyTypes.
+    expect(vue).toContain('data: undefined,');
+    expect(vue).toContain('expanded: undefined,');
+    expect(vue).toContain('hour12: undefined,');
+    expect(vue).toContain('border: undefined,');
+    expect(vue).toContain('autoPlay: undefined,');
+    expect(vue).toContain('expanded?: boolean | number | undefined;');
+    expect(vue).toContain('hour12?: boolean | null | undefined;');
+    // SSR negative flags, kebab-case attrs, and attribute: false prop-only routing.
+    expect(vue).toContain("const __negAttrs: Record<string, string> = { border: 'no-border' };");
+    expect(vue).toContain("const __attrNames: Record<string, string> = { maxLines: 'max-lines', autoPlay: 'autoplay' };");
+    expect(vue).toContain("const __propOnly = new Set(['data']);");
+    expect(vue).toContain("if (v === false) out[`^${__negAttrs[k]}`] = '';");
+  });
+
+  it('Svelte splits per-prop $effect sync, supports clearing to undefined, and emits no-* SSR attributes', () => {
+    const pickerMeta = {
+      tag: 'arc-date-range-picker',
+      className: 'ArcDateRangePicker',
+      pascalName: 'DateRangePicker',
+      tier: 'input',
+      props: [
+        { name: 'value', type: 'String', default: "''", reflect: false, values: [], docType: '', attribute: null },
+        { name: 'start', type: 'String', default: "''", reflect: false, values: [], docType: '', attribute: 'start' },
+        { name: 'end', type: 'String', default: "''", reflect: false, values: [], docType: '', attribute: 'end' },
+        { name: 'files', type: 'Array', default: '[]', reflect: false, values: [], docType: '', attribute: null },
+        { name: 'scrolled', type: 'Boolean', default: 'false', reflect: true, values: [], docType: '', attribute: 'scrolled', derived: true },
+        { name: 'border', type: 'Boolean', default: 'true', reflect: true, values: [], docType: '', attribute: 'border', negativeAttribute: 'no-border' },
+        { name: 'prompt', type: 'String', default: 'undefined', reflect: false, values: [], docType: '', attribute: 'prompt' },
+      ],
+      css: '',
+      template: '<slot></slot>',
+      slots: [],
+      hasDefaultSlot: true,
+      events: ['arc-change'],
+      eventDetails: { 'arc-change': ['value', 'start', 'end'] },
+      methods: [],
+      interactivity: 'interactive',
+      hostDisplay: 'block',
+    };
+
+    const svelte = readFileSync(generateSvelte(pickerMeta, config('out/r402-sv'), tmpDir).path, 'utf-8');
+    // Independent per-prop `$effect` calls via `__sync`.
+    expect(svelte).toContain("__sync('value', () => value);");
+    expect(svelte).toContain("__sync('start', () => start);");
+    expect(svelte).toContain("__sync('end', () => end);");
+    expect(svelte).toContain("__sync('files', () => files);");
+    expect(svelte).toContain("__sync('scrolled', () => scrolled);");
+    expect(svelte).toContain("__sync('border', () => border, true);");
+    expect(svelte).toContain("__sync('prompt', () => prompt);");
+    // Uncontrolled/derived/property-synced props are NOT defaulted in `$props()`.
+    const propsLine = svelte.split('\n').find((l) => l.includes('= $props();')) ?? '';
+    expect(propsLine).not.toContain('files =');
+    expect(propsLine).not.toContain('scrolled =');
+    expect(propsLine).not.toContain('border =');
+    // Negative boolean flag renders `no-border` on SSR when `false`.
+    expect(svelte).toContain("no-border={border === false ? '' : undefined}");
+    // Tracks `set` so cleared optional props reset back to `undefined` (`reset`).
+    expect(svelte).toContain('else if (set)');
+    expect(svelte).toContain('target[prop] = reset;');
+  });
+
+  it('Solid 2 emits no-* SSR attributes for negative-flag booleans', () => {
+    const cardMeta = {
+      ...meta,
+      tag: 'arc-card',
+      className: 'ArcCard',
+      pascalName: 'Card',
+      props: [
+        { name: 'border', type: 'Boolean', default: 'true', reflect: true, values: [], docType: '', attribute: 'border', negativeAttribute: 'no-border' },
+        { name: 'padding', type: 'Boolean', default: 'true', reflect: true, values: [], docType: '', attribute: 'padding', negativeAttribute: 'no-padding' },
+      ],
+      events: [],
+      eventDetails: {},
+    };
+    const solid = readFileSync(generateSolid(cardMeta, config('out/r402-so'), tmpDir).path, 'utf-8');
+    expect(solid).toContain('no-border={props.border === false || undefined}');
+    expect(solid).toContain('no-padding={props.padding === false || undefined}');
+    expect(solid).not.toContain(' border={props.border}');
+    expect(solid).toContain('prop:border={props.border}');
+  });
+
+  it('Preact handles null/undefined without "" coercion, maps negative flags + kebab attrs for SSR, and forwards ref everywhere', () => {
+    const codeBlockMeta = {
+      ...meta,
+      tag: 'arc-code-block',
+      className: 'ArcCodeBlock',
+      pascalName: 'CodeBlock',
+      props: [
+        { name: 'prompt', type: 'String', default: 'undefined', reflect: false, values: [], docType: '', attribute: 'prompt' },
+        { name: 'maxLines', type: 'Number', default: 'null', reflect: false, values: [], docType: 'number | null', attribute: 'max-lines' },
+        { name: 'border', type: 'Boolean', default: 'true', reflect: true, values: [], docType: '', attribute: 'border', negativeAttribute: 'no-border' },
+      ],
+      events: [],
+      eventDetails: {},
+      methods: [],
+    };
+    const preact = readFileSync(generatePreact(codeBlockMeta, config('out/r402-pr'), tmpDir).path, 'utf-8');
+    // Forwards ref even on components with no methods.
+    expect(preact).toContain('forwardRef<ArcCodeBlock, CodeBlockProps>');
+    expect(preact).toContain('useImperativeHandle(forwarded, () => ref.current as ArcCodeBlock, []);');
+    // Maps kebab-case attrs and negative flags for SSR.
+    expect(preact).toContain("const __negAttrs: Record<string, string> = { border: 'no-border' };");
+    expect(preact).toContain("const __attrNames: Record<string, string> = { maxLines: 'max-lines' };");
+    // Skips `undefined` and keeps `null` out of `hostProps` (synced via `useLayoutEffect`).
+    expect(preact).toContain('if (v === undefined) continue;');
+    expect(preact).toContain('if (v === null) continue;');
+    expect(preact).toContain('appliedRef');
+    expect(preact).toContain('el[k] = k in __negAttrs ? true : undefined;');
+  });
+
+  it('Angular preserves explicit null on nullable numeric and boolean @Input setters', () => {
+    const boundsMeta = {
+      ...meta,
+      tag: 'arc-number-input',
+      className: 'ArcNumberInput',
+      pascalName: 'NumberInput',
+      props: [
+        { name: 'min', type: 'Number', default: 'null', reflect: false, values: [], docType: 'number | null', attribute: 'min' },
+        { name: 'max', type: 'Number', default: 'null', reflect: false, values: [], docType: 'null | number', attribute: 'max' },
+        { name: 'hour12', type: 'Boolean', default: 'null', reflect: false, values: [], docType: 'boolean | null', attribute: 'hour12' },
+        { name: 'step', type: 'Number', default: '1', reflect: false, values: [], docType: '', attribute: 'step' },
+      ],
+      events: [],
+      eventDetails: {},
+      methods: [],
+    };
+    const ng = readFileSync(generateAngular(boundsMeta, config('out/r402-ng'), tmpDir).path, 'utf-8');
+    expect(ng).toContain('function _nullableNumberAttr(v: number | string | null | undefined): number | null | undefined {');
+    expect(ng).toContain('if (v === null) return null;');
+    expect(ng).toContain('function _nullableBooleanAttr(v: boolean | string | null | undefined): boolean | null | undefined {');
+    expect(ng).toContain('@Input({ transform: _nullableNumberAttr }) set min(value: number | null | undefined) {');
+    expect(ng).toContain('@Input({ transform: _nullableNumberAttr }) set max(value: null | number | undefined) {');
+    expect(ng).toContain('@Input({ transform: _nullableBooleanAttr }) set hour12(value: boolean | null | undefined) {');
+    expect(ng).toContain('@Input({ transform: _numberAttr }) set step(value: number | undefined) {');
   });
 });
